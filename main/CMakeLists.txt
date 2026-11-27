@@ -1,0 +1,19 @@
+idf_component_register(
+    SRCS
+        "app_main.c"
+        "board_display.c"
+        "board_touch.c"
+        "board_audio.c"
+        "board_power.c"
+        "ui.c"
+        "ui_font.c"
+        "ui_fonts.c"
+    INCLUDE_DIRS "include"
+    REQUIRES
+        driver
+        esp_lcd
+        esp_timer
+        esp_driver_i2c
+        esp_driver_i2s
+        esp_driver_gpio
+)

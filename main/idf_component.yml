@@ -1,0 +1,11 @@
+## Managed dependencies for the AMOLED 2.06 bring-up.
+## esp_lcd_sh8601 is Waveshare's QSPI AMOLED panel driver (the panel is an
+## SH8601/CO5300-class controller; the docs call it CO5300, the driver they
+## ship is SH8601 and it is the one that actually initialises this panel).
+dependencies:
+  idf: ">=5.3"
+  waveshare/esp_lcd_sh8601: "*"
+  espressif/esp_lcd_touch: "*"
+  espressif/esp_lcd_touch_ft5x06: "*"
+  espressif/esp_lcd_touch_cst816s: "*"
+  espressif/esp_codec_dev: "*"
