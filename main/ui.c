@@ -61,10 +61,13 @@ static const char *TAG = "ui";
 #define Y_SMET    172
 #define H_SMET    28
 #define Y_LBL     206
+/* The trace is a convenience; the history is what gets read.  Halved to 55 px
+ * (the Passport runs 45 px on a 320-tall panel) and the waterfall takes the
+ * freed 55 rows: 69 -> 124 rows, i.e. 24 s of history at ~5 sweeps/s. */
 #define Y_PLOT    228
-#define H_PLOT    110
-#define Y_WF      342
-#define H_WF      69
+#define H_PLOT    55
+#define Y_WF      287
+#define H_WF      124
 #define Y_SCALE   414
 #define Y_CHIPS   434
 #define H_CHIPS   (476 - Y_CHIPS)
@@ -282,6 +285,12 @@ static void draw_top(const ui_state_t *st, dirty_t *d)
 
 static void draw_frequency(const ui_state_t *st, dirty_t *d)
 {
+    /* Clear first.  This is the only section that used to draw straight over
+     * the previous frame: dirty-rect flushing means the old glyphs are still
+     * in the framebuffer, so a changed frequency ("7.300.000" -> "14.074.000")
+     * laid the new digits on top of the old ones.  It never showed while the
+     * demo sweep kept the frequency constant. */
+    band(Y_FREQ, Y_SMET - Y_FREQ, C_BG);
     char b[24];
     snprintf(b, sizeof b, "%ld.%03ld.%03ld", (long)(st->freq_hz / 1000000),
              (long)((st->freq_hz / 1000) % 1000), (long)(st->freq_hz % 1000));

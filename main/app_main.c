@@ -172,7 +172,10 @@ void app_main(void)
         }
         spec_seq_last = st.spec_seq;
 
+        static int32_t freq_prev;
+        static uint32_t freq_changes;
         st.freq_hz = radio.freq_hz ? radio.freq_hz : 7079510;
+        if (st.freq_hz != freq_prev) { freq_prev = st.freq_hz; freq_changes++; }
         st.vfo = radio.vfo ? radio.vfo : 'A';
         snprintf(st.mode_name, sizeof st.mode_name, "%.7s",
                  radio.mode_name[0] ? radio.mode_name : "---");
@@ -199,12 +202,12 @@ void app_main(void)
             t_last_log = now;
             uint32_t spec_ok, spec_short, spec_len;
             mrrc_net_ws_stats(&spec_ok, &spec_short, &spec_len);
-            ESP_LOGI(TAG, "link=%d rssi=%d rx_audio=%u spec=%lu/%u(len %u) freq=%ld %s S%d "
+            ESP_LOGI(TAG, "link=%d rssi=%d rx_audio=%u spec=%lu/%u(len %u) freq=%ld(%u chg) %s S%d "
                      "span=%ldk bat=%d%% chg=%d mic=%d (%.0f dBFS) imu=%d %+d,%+d,%+d mg "
                      "rtc=%02u:%02u touch %d/%d fps=%.1f heap=%u",
                      st.link_up, st.rssi, (unsigned)mrrc_net_audio_frames(),
                      (unsigned long)st.spec_seq, (unsigned)spec_ok, (unsigned)spec_len,
-                     (long)st.freq_hz, st.mode_name,
+                     (long)st.freq_hz, (unsigned)freq_changes, st.mode_name,
                      st.s_meter, (long)(st.span_hz / 1000),
                      st.battery_pct, st.charging, mic_peak,
                      20.0f * log10f((float)(mic_peak > 0 ? mic_peak : 1) / 32768.0f),
