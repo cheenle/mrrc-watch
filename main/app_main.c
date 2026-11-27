@@ -11,6 +11,7 @@
  */
 #include "board.h"
 #include "board_pins.h"
+#include "mrrc_net.h"
 #include "ui.h"
 
 #include <math.h>
@@ -24,6 +25,11 @@
 #include "freertos/task.h"
 
 static const char *TAG = "app";
+
+/* SS05 index -> span in Hz, same table as the Passport. */
+static const int32_t k_span_hz[10] = {
+    1000, 2000, 5000, 10000, 20000, 50000, 100000, 200000, 500000, 1000000
+};
 
 static i2c_master_bus_handle_t s_i2c;
 
@@ -85,6 +91,9 @@ void app_main(void)
     ESP_LOGI(TAG, "touch=%s imu=%d rtc=%d", tperr == ESP_OK ? "ok" : "missing",
              imu_ok, rtc_ok);
 
+    /* Wi-Fi + the single /WSterminal socket (protocol from the Passport). */
+    mrrc_net_start();
+
     /* The console re-enumerates over USB, so replay the diagnostics once. */
     vTaskDelay(pdMS_TO_TICKS(6000));
     ESP_LOGI(TAG, "--- recap ---");
@@ -96,6 +105,7 @@ void app_main(void)
     st.battery_pct = -1;
 
     int64_t t_start = esp_timer_get_time() / 1000;
+    int64_t t_tx_start = t_start;
     int64_t t_last_log = t_start;
     int64_t t_last_info = 0;
     uint32_t frames = 0;
@@ -149,25 +159,36 @@ void app_main(void)
             st.fps = dt > 0.5f ? (float)frames / dt : 0.0f;
         }
 
-        /* ── simulated radio state (WebSocket client is next) ────── */
-        st.freq_hz = 7079510;
-        st.vfo = 'A';
-        if (!st.mode_name[0]) snprintf(st.mode_name, sizeof st.mode_name, "LSB");
-        snprintf(st.s_unit, sizeof st.s_unit, "9+%d", (int)(frames / 40) % 20);
-        st.s_meter = 90 + (int)(frames % 30);
-        st.filter_hz = 2400;
-        st.af_gain = 128;
-        st.tx_status = 0;
-        st.rssi = -55;
-        st.link_up = true;
+        /* ── live state from the link ─────────────────────────────── */
+        static mrrc_state_t radio;
+        static uint32_t spec_seq_last;
+        mrrc_net_snapshot(&radio, st.spec, &st.spec_seq, &st.link_up);
+        st.rssi = mrrc_net_rssi();
+        if (st.spec_seq == spec_seq_last && radio.seq == 0) {
+            /* nothing from the server yet: keep the panel alive with the demo
+             * sweep so the scope is visibly working while Wi-Fi comes up */
+            demo_spectrum(st.spec, MRRC_BINS, frames);
+            st.spec_seq = frames;
+        }
+        spec_seq_last = st.spec_seq;
+
+        st.freq_hz = radio.freq_hz ? radio.freq_hz : 7079510;
+        st.vfo = radio.vfo ? radio.vfo : 'A';
+        snprintf(st.mode_name, sizeof st.mode_name, "%.7s",
+                 radio.mode_name[0] ? radio.mode_name : "---");
+        snprintf(st.s_unit, sizeof st.s_unit, "%.11s", radio.s_unit);
+        st.s_meter = radio.s_meter;
+        st.filter_hz = radio.filter_hz;
+        st.af_gain = radio.af_gain;
+        st.tx_status = radio.tx_status;
+        st.swr = radio.swr > 0 ? radio.swr : 1.0f;
+        st.power_w = (int)(radio.power_w + 0.5f);
+        st.span_hz = k_span_hz[radio.scope_span >= 0 && radio.scope_span <= 9
+                               ? radio.scope_span : 6];
         st.volume_pct = 80;
         st.step_hz = 1000;
-        st.span_hz = 100000;
-        st.swr = 1.2f;
-        st.alc = 30.0f;
-        st.power_w = 100;
-        demo_spectrum(st.spec, MRRC_BINS, frames);
-        st.spec_seq = frames++;
+        st.tx_secs = radio.tx_status ? (int)((now - t_tx_start) / 1000) : 0;
+        frames++;
 
         int dx, dy, dw, dh;
         if (ui_render(&st, &dx, &dy, &dw, &dh)) {
@@ -176,8 +197,15 @@ void app_main(void)
 
         if (now - t_last_log > 5000) {
             t_last_log = now;
-            ESP_LOGI(TAG, "bat=%d%% chg=%d mic=%d (%.0f dBFS) imu=%d %+d,%+d,%+d mg "
+            uint32_t spec_ok, spec_short, spec_len;
+            mrrc_net_ws_stats(&spec_ok, &spec_short, &spec_len);
+            ESP_LOGI(TAG, "link=%d rssi=%d rx_audio=%u spec=%lu/%u(len %u) freq=%ld %s S%d "
+                     "span=%ldk bat=%d%% chg=%d mic=%d (%.0f dBFS) imu=%d %+d,%+d,%+d mg "
                      "rtc=%02u:%02u touch %d/%d fps=%.1f heap=%u",
+                     st.link_up, st.rssi, (unsigned)mrrc_net_audio_frames(),
+                     (unsigned long)st.spec_seq, (unsigned)spec_ok, (unsigned)spec_len,
+                     (long)st.freq_hz, st.mode_name,
+                     st.s_meter, (long)(st.span_hz / 1000),
                      st.battery_pct, st.charging, mic_peak,
                      20.0f * log10f((float)(mic_peak > 0 ? mic_peak : 1) / 32768.0f),
                      imu_ok, (int)st.ax, (int)st.ay, (int)st.az, st.rtc_hour, st.rtc_min,

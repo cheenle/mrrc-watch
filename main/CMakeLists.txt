@@ -8,6 +8,8 @@ idf_component_register(
         "board_imu.c"
         "board_rtc.c"
         "ui.c"
+        "mrrc_net.c"
+        "mrrc_cfg.c"
         "demo_spectrum.c"
         "ui_font.c"
         "ui_fonts.c"
@@ -19,4 +21,12 @@ idf_component_register(
         esp_driver_i2c
         esp_driver_i2s
         esp_driver_gpio
+        esp_wifi
+        esp_netif
+        esp_event
+        esp_http_client
+        esp_websocket_client
+        json
+        nvs_flash
+        mbedtls
 )

@@ -1,0 +1,19 @@
+menu "MRRC link"
+
+    config MRRC_WIFI_SSID
+        string "Wi-Fi SSID"
+        default "CMCC-cnham"
+    config MRRC_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+    config MRRC_SERVER_HOST
+        string "MRRC server host"
+        default "192.168.1.217"
+    config MRRC_SERVER_PORT
+        int "MRRC server port (wss)"
+        default 8888
+    config MRRC_SERVER_PASSWORD
+        string "MRRC server password"
+        default ""
+
+endmenu

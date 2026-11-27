@@ -1,0 +1,37 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "ui.h"
+
+/* Radio state as the link layer keeps it (the Passport's mrrc_state_t, minus
+ * the channel list this board does not use yet). */
+typedef struct {
+    int32_t  freq_hz, vfo_a_hz, vfo_b_hz;
+    char     vfo, mode_name[12], band_name[8];
+    int      s_meter;              /* 0..255 */
+    char     s_unit[12];
+    int      af_gain, filter_hz, scope_span;
+    int      tx_status;            /* 0 RX, 1 TX, 2 TUNE */
+    float    power_w, swr;
+    bool     radio_online;
+    uint32_t seq, meter_seq;
+} mrrc_state_t;
+
+void mrrc_net_start(void);
+bool mrrc_net_up(void);
+int  mrrc_net_rssi(void);
+void mrrc_state_lock(void);
+void mrrc_state_unlock(void);
+
+/* Copy the last known state (+ spectrum) for one UI frame. */
+void mrrc_net_snapshot(mrrc_state_t *out, uint8_t *spec, uint32_t *spec_seq,
+                       bool *link_up);
+
+/* Downlink audio frames received so far (audio itself is the next stage). */
+uint32_t mrrc_net_audio_frames(void);
+
+/* Spectrum delivery counters: frames accepted, frames rejected as too short,
+ * and the byte length of the last one (852 = [chan][version][850]). */
+void mrrc_net_ws_stats(uint32_t *spec_ok, uint32_t *spec_short, uint32_t *last_len);

@@ -9,3 +9,4 @@ dependencies:
   espressif/esp_lcd_touch_ft5x06: "*"
   espressif/esp_lcd_touch_cst816s: "*"
   espressif/esp_codec_dev: "*"
+  espressif/esp_websocket_client: "*"
