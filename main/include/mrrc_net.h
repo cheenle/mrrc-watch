@@ -41,3 +41,8 @@ bool mrrc_net_send_bin(const void *data, size_t len);
 void mrrc_net_send_txhb(void);
 void mrrc_net_set_ptt(bool on);
 bool mrrc_net_tx_busy(void);
+
+/* Ask the server to tune the radio.  Sent both while dragging (throttled) and
+ * once on release, so the VFO lands on the value the finger left behind even if
+ * an intermediate message was dropped. */
+void mrrc_net_set_freq(int32_t hz);

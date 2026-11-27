@@ -510,6 +510,13 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
     return true;
 }
 
+bool ui_hit_scope(int x, int y)
+{
+    const int y0 = Y_PLOT;
+    const int y1 = Y_WF + H_WF * WF_ROW_PX;
+    return x >= 0 && x < W && y >= y0 && y < y1;
+}
+
 void ui_start(void)
 {
     s_fb = board_display_fb();

@@ -46,6 +46,10 @@ typedef struct {
 
 void ui_start(void);
 void ui_toast(const char *msg);
+
+/* True when a panel point is inside the scope + waterfall block, i.e. the area
+ * a horizontal drag tunes from. */
+bool ui_hit_scope(int x, int y);
 bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh);
 
 /* Synthetic FT-710-style spectrum until the Wi-Fi/WebSocket layer is ported:

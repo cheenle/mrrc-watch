@@ -451,3 +451,12 @@ void mrrc_net_set_ptt(bool on)
 }
 
 bool mrrc_net_tx_busy(void) { return s_tx_busy; }
+
+void mrrc_net_set_freq(int32_t hz)
+{
+    if (!s_ws || !s_up) return;
+    char b[80];
+    snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"freq\",\"value\":%ld}",
+             (long)hz);
+    esp_websocket_client_send_text(s_ws, b, (int)strlen(b), pdMS_TO_TICKS(400));
+}

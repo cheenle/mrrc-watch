@@ -112,6 +112,23 @@ void app_main(void)
     int64_t t_tx_start = t_start;
     bool ptt_on = false;
     bool vol_mode = false;
+
+    /* ── touch tuning ────────────────────────────────────────────────
+     * Drag horizontally across the scope/waterfall to tune.  One step is
+     * TUNE_PX_PER_KHZ pixels and one step is 1 kHz, so the frequency always
+     * lands on a whole kHz (the operator asked for integers, and a scope drag
+     * that leaves 7314.37 kHz on the VFO is useless).
+     *
+     * The display follows the finger locally and the server is told at most
+     * every TUNE_SEND_MS, plus once on release: a 10 Hz stream of `set freq`
+     * messages would queue behind the audio uplink and feel laggy, and the
+     * final message guarantees the VFO ends where the finger left it. */
+    #define TUNE_PX_PER_KHZ 4
+    #define TUNE_SEND_MS    120
+    bool tuning = false;
+    int16_t tune_x0 = 0;
+    int32_t tune_base = 0, tune_now = 0;
+    int64_t tune_last_send = 0;
     int64_t t_last_log = t_start;
     int64_t t_last_info = 0;
     uint32_t frames = 0;
@@ -127,12 +144,26 @@ void app_main(void)
         if (tperr == ESP_OK) {
             touch_point_t p;
             touch_reads++;
-            if (board_touch_read(&p)) {
-                touch_hits++;
-                /* No on-screen use yet; the coordinates go to the log so the
-                 * panel mapping can be checked without a debug screen. */
-                if ((touch_hits % 20) == 1) {
-                    ESP_LOGI(TAG, "touch %u,%u", p.x, p.y);
+            const bool down = board_touch_read(&p);
+            if (down) touch_hits++;
+
+            if (down && !tuning && ui_hit_scope(p.x, p.y)) {
+                tuning = true;
+                tune_x0 = (int16_t)p.x;
+                tune_base = tune_now = st.freq_hz;
+            } else if (!down && tuning) {
+                tuning = false;
+                mrrc_net_set_freq(tune_now);       /* final value, always sent */
+                ESP_LOGI(TAG, "tune -> %ld Hz", (long)tune_now);
+            } else if (down && tuning) {
+                int32_t khz = (int32_t)(p.x - tune_x0) / TUNE_PX_PER_KHZ;
+                int32_t want = ((tune_base / 1000) + khz) * 1000;   /* whole kHz */
+                if (want < 100000) want = 100000;
+                if (want > 54000000) want = 54000000;
+                tune_now = want;
+                if (now - tune_last_send >= TUNE_SEND_MS) {
+                    tune_last_send = now;
+                    mrrc_net_set_freq(tune_now);
                 }
             }
         }
@@ -180,8 +211,10 @@ void app_main(void)
 
         static int32_t freq_prev;
         static uint32_t freq_changes;
-        st.freq_hz = radio.freq_hz ? radio.freq_hz : 7079510;
+        st.freq_hz = tuning ? tune_now
+                            : (radio.freq_hz ? radio.freq_hz : 7079510);
         if (st.freq_hz != freq_prev) { freq_prev = st.freq_hz; freq_changes++; }
+        if (!tuning && tune_now && radio.freq_hz == tune_now) tune_now = 0;
         st.vfo = radio.vfo ? radio.vfo : 'A';
         snprintf(st.mode_name, sizeof st.mode_name, "%.7s",
                  radio.mode_name[0] ? radio.mode_name : "---");
