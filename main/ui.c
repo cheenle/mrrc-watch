@@ -61,14 +61,19 @@ static const char *TAG = "ui";
 #define Y_SMET    172
 #define H_SMET    28
 #define Y_LBL     206
-/* The trace is a convenience; the history is what gets read.  Halved to 55 px
- * (the Passport runs 45 px on a 320-tall panel) and the waterfall takes the
- * freed 55 rows: 69 -> 124 rows, i.e. 24 s of history at ~5 sweeps/s. */
+/* Trace 82 px (= 55 x 1.5), waterfall fills the rest with 2 px rows.
+ *
+ * Two px per row halves the history for the same height, but it is far easier
+ * to read at arm's length: at 1 px a row, adjacent sweeps smear into a wash on
+ * an AMOLED this size.  48 rows x 2 px = 96 px, ~10 s of history at the radio's
+ * 5 sweeps/s — the trace above carries the short-term shape, the history the
+ * last ten seconds. */
 #define Y_PLOT    228
-#define H_PLOT    55
-#define Y_WF      287
-#define H_WF      124
+#define H_PLOT    82
 #define Y_SCALE   414
+#define Y_WF      (Y_PLOT + H_PLOT + 4)
+#define WF_ROW_PX 2
+#define H_WF      (((Y_SCALE - 3) - Y_WF) / WF_ROW_PX)   /* rows, not pixels */
 #define Y_CHIPS   434
 #define H_CHIPS   (476 - Y_CHIPS)
 
@@ -258,8 +263,10 @@ static void draw_top(const ui_state_t *st, dirty_t *d)
         }
     }
 
-    const char *mode = st->mode_name[0] ? st->mode_name : "---";
+    char mode[8];
+    snprintf(mode, sizeof mode, "%.5s", st->mode_name[0] ? st->mode_name : "---");
     int mw = font_width(&font_ui, mode) + 18;
+    if (mw > 118) mw = 118;                 /* never reach the right cluster */
     fill(MX, Y_HDR + 6, mw, 28, C_ORANGE);
     txt(&font_ui, MX + 9, Y_HDR + 8, mode, C_TEXT);
 
@@ -273,12 +280,10 @@ static void draw_top(const ui_state_t *st, dirty_t *d)
         txt_r(&font_ui, xr, Y_HDR + 8, b, st->battery_pct < 20 ? C_RED : C_TEXT);
         xr -= font_width(&font_ui, b) + 16;
     }
-    snprintf(b, sizeof b, "VFO %c", st->vfo ? st->vfo : 'A');
-    txt_r(&font_ui, xr, Y_HDR + 8, b, C_TEXT);
-    xr -= font_width(&font_ui, b) + 16;
-
+    /* No VFO label: with a longer mode name ("DATA-U") the badge ran into the
+     * clock.  The clock is the last item on the left of the battery. */
     snprintf(b, sizeof b, "%02u:%02u", st->rtc_hour, st->rtc_min);
-    txt_r(&font_ui, xr, Y_HDR + 8, b, C_DIM);
+    txt_r(&font_ui, xr, Y_HDR + 8, b, C_TEXT);
 
     dirty_add(d, 0, Y_HDR, W, H_HDR);
 }
@@ -382,13 +387,17 @@ static void draw_waterfall(const uint8_t *idx)
 {
     s_wf_head = (s_wf_head + 1) % H_WF;
     memcpy(s_wf + s_wf_head * W, idx, W);
-    /* newest row on top, as in the Passport */
+    /* newest row on top, as in the Passport; each row WF_ROW_PX tall */
     for (int r = 0; r < H_WF; r++) {
         int k = (s_wf_head - r + H_WF) % H_WF;
         const uint8_t *src = s_wf + k * W;
-        uint16_t *dst = s_fb + (Y_WF + r) * W;
-        const int ins = corner_inset(Y_WF + r);
-        for (int x = ins; x < W - ins; x++) dst[x] = s_heat[src[x]];
+        for (int dy = 0; dy < WF_ROW_PX; dy++) {
+            int row = Y_WF + r * WF_ROW_PX + dy;
+            if (row >= Y_SCALE) break;
+            uint16_t *dst = s_fb + row * W;
+            const int ins = corner_inset(row);
+            for (int x = ins; x < W - ins; x++) dst[x] = s_heat[src[x]];
+        }
     }
 }
 
@@ -466,7 +475,7 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
         s_fft_primed = true;
         draw_plot(st->tx_status > 0);
         draw_waterfall(idx);
-        dirty_add(&d, 0, Y_PLOT, W, (Y_WF + H_WF) - Y_PLOT);
+        dirty_add(&d, 0, Y_PLOT, W, (Y_WF + H_WF * WF_ROW_PX) - Y_PLOT);
     }
     if (all || st->clock_sec != s_prev.clock_sec || st->battery_pct != s_prev.battery_pct ||
         st->rssi != s_prev.rssi) {
