@@ -21,6 +21,7 @@ typedef struct {
     float    swr, alc;
     int      power_w;
     int      rssi;
+    int      tune_step_hz;
     bool     link_up;
     int      volume_pct;
     int32_t  step_hz;
@@ -57,7 +58,10 @@ void ui_mode_menu(bool open);
 bool ui_mode_menu_open(void);
 int  ui_mode_menu_hit(int x, int y);   /* row index, or -1 */
 bool ui_badge_hit(int x, int y);       /* the mode badge: opens the menu */
-bool ui_chip_mode_hit(int x, int y);   /* FREQ/VOL chip in the bottom bar */
+bool ui_chip_mode_hit(int x, int y);
+bool ui_scale_hit(int x, int y);
+void ui_cal_draw(void);
+void ui_cal_expect(int idx, int *x, int *y);   /* frequency-scale row: cycles the step */
 void ui_volume_badge(int pct);
 void ui_volume_hide(void);
 /* Mode names offered by the menu, also used by the caller to send set/mode. */

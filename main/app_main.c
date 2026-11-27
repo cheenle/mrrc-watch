@@ -13,6 +13,7 @@
 #include "board_pins.h"
 #include "mrrc_audio.h"
 #include "board_input.h"
+#include "driver/gpio.h"
 #include "mrrc_net.h"
 #include "ui.h"
 
@@ -104,12 +105,50 @@ void app_main(void)
     board_power_dump();
     i2c_scan_log();
 
+#ifdef CONFIG_MRRC_TOUCH_CAL
+    /* Calibration: draw the four targets, log every press against the expected
+     * point, and do nothing else.  Read the ratios off the log and then either
+     * fix the driver's swap/mirror flags or correct here. */
+    ui_cal_draw();
+    board_display_flush(0, 0, LCD_H_RES, LCD_V_RES);
+    ESP_LOGW(TAG, "TOUCH CALIBRATION: tap targets 1..4 in order");
+    int cal_idx = 0;
+    static bool cal_was_down;
+    while (1) {
+        touch_point_t p;
+        const bool down = board_touch_read(&p);
+        if (down && !cal_was_down) {
+            int ex, ey;
+            ui_cal_expect(cal_idx, &ex, &ey);
+            ESP_LOGW(TAG, "cal %d: expected %d,%d  got %u,%u  (dx %+d dy %+d)",
+                     cal_idx + 1, ex, ey, p.x, p.y, (int)p.x - ex, (int)p.y - ey);
+            cal_idx = (cal_idx + 1) & 3;
+        }
+        cal_was_down = down;
+        /* Prove the INT line itself is alive: without this a "no taps" report
+         * cannot be told apart from "the controller never asserts INT". */
+        static int64_t t_int;
+        if (esp_timer_get_time() / 1000 - t_int > 1000) {
+            t_int = esp_timer_get_time() / 1000;
+            ESP_LOGI(TAG, "cal poll: INT=%d", gpio_get_level(PIN_TP_INT));
+        }
+        vTaskDelay(pdMS_TO_TICKS(20));
+    }
+#endif
+
     ui_state_t st;
     memset(&st, 0, sizeof st);
     st.battery_pct = -1;
 
     /* Last snapshot from the link layer; also read by the gesture code (span). */
     static mrrc_state_t radio;
+
+    /* Watch panel: drop the backlight after 20 s without a touch and restore it
+     * on the next one.  AMOLED power is dominated by lit pixels, so this is the
+     * single biggest saving when the terminal is just sitting on a frequency. */
+    #define DIM_AFTER_MS 20000
+    int64_t t_last_touch = esp_timer_get_time() / 1000;
+    bool dimmed = false;
 
     int64_t t_start = esp_timer_get_time() / 1000;
     int64_t t_tx_start = t_start;
@@ -126,6 +165,10 @@ void app_main(void)
      * every TUNE_SEND_MS, plus once on release: a 10 Hz stream of `set freq`
      * messages would queue behind the audio uplink and feel laggy, and the
      * final message guarantees the VFO ends where the finger left it. */
+    /* Tuning granularity.  The gesture keeps its 4 px per step, but a step is
+     * whatever the operator selected by tapping the scale row: 1 kHz for casual
+     * tuning, 100 Hz for fine work, 10 kHz for band hopping. */
+    int32_t tune_step = 1000;
     #define TUNE_PX_PER_KHZ 4
     #define TUNE_SEND_MS    120
     #define LOCK_PX         14       /* movement before the axis is decided */
@@ -155,7 +198,15 @@ void app_main(void)
             touch_point_t p;
             touch_reads++;
             const bool down = board_touch_read(&p);
-            if (down) touch_hits++;
+            if (down) {
+                touch_hits++;
+                t_last_touch = now;
+                if (dimmed) {
+                    board_display_brightness(80);
+                    dimmed = false;
+                    ESP_LOGI(TAG, "backlight -> 80%% (touch)");
+                }
+            }
 
             static bool was_down;
             if (down && !was_down) {
@@ -182,6 +233,10 @@ void app_main(void)
                 } else if (ui_chip_mode_hit(p.x, p.y)) {
                     vol_mode = !vol_mode;
                     ESP_LOGI(TAG, "tap: knob mode -> %s", vol_mode ? "VOL" : "FREQ");
+                } else if (ui_scale_hit(p.x, p.y)) {
+                    tune_step = (tune_step == 1000) ? 100
+                              : (tune_step == 100)  ? 10000 : 1000;
+                    ESP_LOGI(TAG, "tap: step -> %ld Hz", (long)tune_step);
                 } else {
                     ESP_LOGI(TAG, "tap: miss at %u,%u", p.x, p.y);
                 }
@@ -213,8 +268,8 @@ void app_main(void)
                     gstate = G_IDLE;
                 }
             } else if (down && gstate == G_TUNE) {
-                int32_t khz = (int32_t)(p.x - gx0) / TUNE_PX_PER_KHZ;
-                int32_t want = ((tune_base / 1000) + khz) * 1000;   /* whole kHz */
+                int32_t steps = (int32_t)(p.x - gx0) / TUNE_PX_PER_KHZ;
+                int32_t want = ((tune_base / tune_step) + steps) * tune_step;
                 if (want < 100000) want = 100000;
                 if (want > 54000000) want = 54000000;
                 tune_now = want;
@@ -299,8 +354,9 @@ void app_main(void)
         st.power_w = (int)(radio.power_w + 0.5f);
         st.span_hz = k_span_hz[radio.scope_span >= 0 && radio.scope_span <= 9
                                ? radio.scope_span : 6];
-        st.volume_pct = 80;
+        st.volume_pct = board_audio_volume();
         st.ui_mode_vol = vol_mode;
+        st.tune_step_hz = tune_step;
         st.step_hz = 1000;
         st.tx_secs = radio.tx_status ? (int)((now - t_tx_start) / 1000) : 0;
         frames++;
@@ -391,6 +447,12 @@ void app_main(void)
             ESP_LOGI(TAG, "heap=%u min=%u internal=%u", (unsigned)esp_get_free_heap_size(),
                      (unsigned)esp_get_minimum_free_heap_size(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        }
+
+        if (!dimmed && !ptt_on && now - t_last_touch > DIM_AFTER_MS) {
+            board_display_brightness(25);
+            dimmed = true;
+            ESP_LOGI(TAG, "backlight -> 25%% (idle %d s)", DIM_AFTER_MS / 1000);
         }
 
         vTaskDelay(pdMS_TO_TICKS(80));   /* ~12 fps scope cadence */

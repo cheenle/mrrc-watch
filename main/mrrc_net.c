@@ -163,7 +163,10 @@ static void handle_json(const char *json, int len)
         }
     } else if (!strcmp(type, "error")) {
         const cJSON *m = cJSON_GetObjectItem(root, "message");
-        if (cJSON_IsString(m)) ESP_LOGW(TAG, "server error: %s", m->valuestring);
+        if (cJSON_IsString(m)) {
+            ESP_LOGW(TAG, "server error: %s", m->valuestring);
+            ui_toast(m->valuestring);      /* the operator needs to see a refusal */
+        }
     } else if (!strcmp(type, "onlineUsers") || !strcmp(type, "audioCaps")) {
         /* informational */
     } else {

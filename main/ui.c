@@ -31,6 +31,7 @@
 #include <string.h>
 
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "ui_font.h"
 
 static const char *TAG = "ui";
@@ -91,6 +92,7 @@ static bool      s_fft_primed;
 static ui_state_t s_prev;
 static bool      s_have_prev;
 static char      s_toast[40];
+static int64_t   s_toast_until_ms;
 
 /* ── primitives ─────────────────────────────────────────────────── */
 static void fill(int x, int y, int w, int h, uint16_t c)
@@ -307,6 +309,12 @@ bool ui_badge_hit(int x, int y)
     return x >= MX - 8 && x < MX + 110 && y >= Y_HDR + 2 && y < Y_HDR + 46;
 }
 
+bool ui_scale_hit(int x, int y)
+{
+    /* the row under the waterfall, padded to 44 px of touch height */
+    return x >= 0 && x < W && y >= Y_SCALE - 6 && y < Y_CHIPS;
+}
+
 bool ui_chip_mode_hit(int x, int y)
 {
     return x >= 0 && x < 150 && y >= Y_CHIPS - 6 && y < H;
@@ -506,6 +514,21 @@ static void fmt_mhz(char *out, size_t n, int32_t hz)
     snprintf(out, n, "%ld.%03ld", (long)(hz / 1000000), (long)((hz / 1000) % 1000));
 }
 
+static void draw_toast(dirty_t *d)
+{
+    if (!s_toast[0]) return;
+    if (esp_timer_get_time() / 1000 > s_toast_until_ms) {
+        s_toast[0] = 0;
+        return;
+    }
+    int w = font_width(&font_small, s_toast) + 20;
+    int x = (W - w) / 2;
+    if (x < 8) { x = 8; w = W - 16; }
+    fill(x, Y_SCALE - 2, w, 22, C_RED);
+    txt(&font_small, x + 10, Y_SCALE + 2, s_toast, C_TEXT);
+    dirty_add(d, x, Y_SCALE - 2, w, 22);
+}
+
 static void draw_scale(const ui_state_t *st, dirty_t *d)
 {
     fill(0, Y_SCALE, W, Y_CHIPS - Y_SCALE, C_BG);
@@ -535,6 +558,16 @@ static void draw_chips(const ui_state_t *st, dirty_t *d)
     plate(&font_small, MX - 12, ty, b, C_TEXT,
           st->ui_mode_vol ? C_ACCENT : C_FIELD);
 
+    /* Tuning step, right where the operator looks after a swipe.  1k / 100 /
+     * 10k, cycled by tapping the frequency-scale row. */
+    int sw = font_width(&font_small, b) + 16;
+    if (st->tune_step_hz >= 10000)      snprintf(b, sizeof b, "10k");
+    else if (st->tune_step_hz >= 1000)  snprintf(b, sizeof b, "%ldk",
+                                                  (long)(st->tune_step_hz / 1000));
+    else                                snprintf(b, sizeof b, "%ld",
+                                                  (long)st->tune_step_hz);
+    plate(&font_small, MX - 12 + sw, ty, b, C_TEXT, C_FIELD_D);
+
     if (st->tx_status > 0) {
         snprintf(b, sizeof b, "TX %d", st->tx_secs);
         txt_c(&font_small, ty, b, C_RED);
@@ -551,6 +584,7 @@ static void draw_chips(const ui_state_t *st, dirty_t *d)
 void ui_toast(const char *msg)
 {
     snprintf(s_toast, sizeof s_toast, "%s", msg ? msg : "");
+    s_toast_until_ms = esp_timer_get_time() / 1000 + 3000;
 }
 
 bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
@@ -600,6 +634,7 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
         draw_chips(st, &d);
     }
 
+    if (s_toast[0]) draw_toast(&d);
     if (s_menu_open) {
         draw_mode_menu();
         dirty_add(&d, 0, MENU_TOP - 34, W, H - (MENU_TOP - 34));
@@ -639,4 +674,40 @@ void ui_start(void)
     memset(s_wf, 0, (size_t)H_WF * W);
     heat_init();
     ESP_LOGI(TAG, "Passport-style UI up: %dx%d, waterfall %d rows", W, H, H_WF);
+}
+
+/* ── touch calibration screen ─────────────────────────────────────
+ * Four targets at coordinates the firmware knows exactly.  Tapping them in
+ * order 1..4 tells us, from the reported points, whether the touch controller's
+ * mapping is offset, scaled, swapped or mirrored — which is not something to
+ * guess at, because every gesture sits on top of it.
+ *
+ * Kept in the image (behind CONFIG_MRRC_TOUCH_CAL) so re-calibrating a unit is
+ * a build flag, not a code change.
+ */
+static const int k_cal_xy[4][2] = {
+    { 80, 140 }, { W - 80, 140 }, { 80, H - 140 }, { W - 80, H - 140 },
+};
+
+void ui_cal_draw(void)
+{
+    fill(0, 0, W, H, C_BG);
+    for (int i = 0; i < 4; i++) {
+        int x = k_cal_xy[i][0], y = k_cal_xy[i][1];
+        fill(x - 34, y - 34, 68, 68, C_FIELD);
+        fill(x - 34, y - 34, 68, 2, C_ORANGE);
+        fill(x - 34, y + 32, 68, 2, C_ORANGE);
+        char b[4];
+        snprintf(b, sizeof b, "%d", i + 1);
+        txt(&font_ui, x - font_width(&font_ui, b) / 2, y - 14, b, C_TEXT);
+    }
+    txt_c(&font_small, 30, "tap 1 2 3 4 in order", C_DIM);
+}
+
+void ui_cal_expect(int idx, int *x, int *y)
+{
+    if (idx < 0) idx = 0;
+    if (idx > 3) idx = 3;
+    *x = k_cal_xy[idx][0];
+    *y = k_cal_xy[idx][1];
 }

@@ -12,6 +12,14 @@ menu "MRRC link"
     config MRRC_SERVER_PORT
         int "MRRC server port (wss)"
         default 8888
+    config MRRC_TOUCH_CAL
+        bool "Boot into the touch calibration screen"
+        default n
+        help
+            Draws four targets at known coordinates and logs the reported point
+            for each.  Use it to derive the touch controller's mapping; the
+            firmware does nothing else while this is on.
+
     config MRRC_PTT_SELFTEST
         bool "Key the transmitter once, 25 s after boot (bench test)"
         default n

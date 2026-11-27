@@ -14,6 +14,7 @@
 #include "esp_lcd_touch_ft5x06.h"
 #include "esp_lcd_touch_cst816s.h"
 #include "driver/gpio.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -88,17 +89,52 @@ esp_err_t board_touch_init(i2c_master_bus_handle_t bus)
 bool board_touch_read(touch_point_t *p)
 {
     if (!s_tp || !p) return false;
-    /* No INT edge since the last read => nothing to do, and no I2C traffic. */
-    if (gpio_get_level(PIN_TP_INT) != 0) {
+
+    /* Poll on a timer, not on the INT line.
+     *
+     * The INT gating looked like the polite thing to do (no I2C traffic when
+     * idle) and it worked for a while, but it is not reliable on this panel:
+     * measured INT = 1 continuously while the user tapped the glass, so every
+     * gesture was dropped and the calibration screen could not be completed.
+     * A 30 Hz poll is one short I2C read per frame and cannot miss a touch. */
+    static int64_t last_ms;
+    const int64_t now = esp_timer_get_time() / 1000;
+    if (now - last_ms < 33) {
         p->down = false;
         return false;
     }
+    last_ms = now;
+
     esp_lcd_touch_read_data(s_tp);
     esp_lcd_touch_point_data_t pt[1] = { 0 };
     uint8_t cnt = 0;
     if (esp_lcd_touch_get_data(s_tp, pt, &cnt, 1) == ESP_OK && cnt > 0) {
-        p->x = pt[0].x;
-        p->y = pt[0].y;
+        /* ── calibration ──────────────────────────────────────────────
+         * Measured on this unit with the four-target screen (targets at
+         * (80,140) (330,140) (80,362) (330,362), taps reported as
+         * (93,181) (336,178) (73,402) (376,381)):
+         *
+         *   reported_x = 1.092 * true_x - 4.4
+         *   reported_y = 0.955 * true_y + 45.8
+         *
+         * i.e. the touch glass sits ~46 px lower than the display window and
+         * spans slightly more than the visible width — which is why taps used
+         * to land one row off.  The inverse below is what makes a finger land
+         * where it points; finger imprecision (a few px) remains, the
+         * systematic ~46 px error does not.
+         */
+        #define CAL_X_GAIN 1.092f
+        #define CAL_X_OFF  (-4.4f)
+        #define CAL_Y_GAIN 0.955f
+        #define CAL_Y_OFF  45.8f
+        int32_t x = (int32_t)(((float)pt[0].x - CAL_X_OFF) / CAL_X_GAIN);
+        int32_t y = (int32_t)(((float)pt[0].y - CAL_Y_OFF) / CAL_Y_GAIN);
+        if (x < 0) x = 0;
+        if (x > LCD_H_RES - 1) x = LCD_H_RES - 1;
+        if (y < 0) y = 0;
+        if (y > LCD_V_RES - 1) y = LCD_V_RES - 1;
+        p->x = (uint16_t)x;
+        p->y = (uint16_t)y;
         p->down = true;
         return true;
     }
