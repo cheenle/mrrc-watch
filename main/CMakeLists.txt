@@ -8,6 +8,7 @@ idf_component_register(
         "board_imu.c"
         "board_rtc.c"
         "ui.c"
+        "demo_spectrum.c"
         "ui_font.c"
         "ui_fonts.c"
     INCLUDE_DIRS "include"

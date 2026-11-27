@@ -10,6 +10,13 @@
  * Frame pushes go through a small internal-RAM band buffer: the full frame is
  * 411 KB in PSRAM, and QSPI DMA is happier copying from internal memory in
  * 32-line chunks than streaming 411 KB of PSRAM in one transfer.
+ *
+ * Every 16-bit pixel is byte-swapped on the way out.  Measured on this panel:
+ * it latches the two bytes of an RGB565 word in the opposite order, so an
+ * orange 0xFD20 arrives as 0x20FD (= blue), pure green 0x07E0 arrives as
+ * 0xE007 (= magenta) and grey/white look fine because they are palindromic.
+ * Setting the MADCTL BGR bit instead only makes red look right and turns green
+ * into magenta, which is how this was pinned down.
  */
 #include "board.h"
 #include "board_pins.h"
@@ -89,9 +96,12 @@ void board_display_flush(int x, int y, int w, int h)
         uint16_t *band = s_band[s_band_cur & 1];
         s_band_cur++;
         for (int r = 0; r < lines; r++) {
-            memcpy(band + r * w,
-                   s_fb + (y + row + r) * LCD_H_RES + x,
-                   (size_t)w * sizeof(uint16_t));
+            const uint16_t *src = s_fb + (y + row + r) * LCD_H_RES + x;
+            uint16_t *dst = band + r * w;
+            for (int i = 0; i < w; i++) {
+                uint16_t v = src[i];
+                dst[i] = (uint16_t)((v >> 8) | (v << 8));
+            }
         }
         esp_lcd_panel_draw_bitmap(s_panel, x, y + row, x + w, y + row + lines, band);
     }

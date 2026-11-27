@@ -18,7 +18,11 @@
 
 static const char *TAG = "imu";
 static i2c_master_dev_handle_t s_dev;
-static int s_lsb_per_g = 8192;          /* ±4 g */
+/* Measured, not from the datasheet: at rest this chip reports ~4390 counts on
+ * the Z axis, i.e. one g, which is the ±8 g scale (4096 LSB/g).  CTRL2 = 0x14
+ * was meant to select ±4 g and clearly does not on this part/revision, so the
+ * scale is derived from the measurement instead of the register. */
+static int s_lsb_per_g = 4096;
 
 static esp_err_t wr(uint8_t reg, uint8_t val)
 {
@@ -63,9 +67,10 @@ esp_err_t board_imu_init(i2c_master_bus_handle_t bus)
         return err;
     }
     wr(0x02, 0x40);        /* auto-increment on, all sensors off for now */
-    wr(0x03, 0x14);        /* accel ±4 g, ODR 250 Hz */
+    wr(0x03, 0x14);        /* accel range/ODR — see s_lsb_per_g note */
     wr(0x08, 0x01);        /* accel on */
-    ESP_LOGI(TAG, "QMI8658C up (±4 g, 250 Hz)");
+    ESP_LOGI(TAG, "QMI8658C up (scale %d LSB/g, from the 1 g rest reading)",
+             s_lsb_per_g);
     return ESP_OK;
 }
 

@@ -1,21 +1,32 @@
 /*
- * Bring-up UI for the AMOLED 2.06 — 410 x 502, hand-drawn, no LVGL.
+ * MRRC terminal UI — 410 x 502 AMOLED, hand-drawn (no LVGL).
  *
- *   y   0.. 56   title + wall clock (PCF85063)
- *   y  60..250   touch pad; the finger position is a crosshair
- *   y 256..330   tilt pad from the QMI8658 (a dot follows gravity)
- *   y 340..386   microphone level
- *   y 392..470   battery / VBUS / charge / fps / heap
- *   y 480..501   footer: touch controller, IMU presence
+ * Ported from the MRRC-Passport terminal (cheenle/mrrc-passport,
+ * main/mrrc_ui.c, a 240x320 panel) — that is the reference for this layout,
+ * not an invention.  Its rows, top to bottom:
  *
- * Every frame is drawn into the full framebuffer but only the rectangle that
- * actually changed is pushed to the panel: a 411 KB full flush over 40 MHz QSPI
- * costs ~82 ms, so a moving crosshair would otherwise cap the UI at 7 fps.
+ *   y   0.. 21  chrome bar    [LSB]          VFO A   87%   ⣿   + accent rule
+ *   y  30.. 82  frequency     white; red while transmitting
+ *   y  84..100  S-meter row   S9+10 ▮▮▮▮░░   FIL 2.4K    AF 128
+ *   y 106..117  scope label   SPECTRUM SCOPE              100K
+ *   y 120..199  spectrum      blue polyline, red on TX, centre marker
+ *   y 200..259  waterfall     Jet, newest row on top
+ *   y 262..273  scale         7.029      7.079      7.129
+ *   y 276..295  chips bar     FREQ | RX / TX 3 | LINK
+ *
+ * This panel is 410x502 instead of 240x320, so every row is scaled by ~1.7 in
+ * x and ~1.57 in y; the proportions and the element set are unchanged.
+ *
+ * The scope maths are the same as the handheld and the browser: fixed floor 71
+ * / ceiling 233, 30 % EMA on the trace, 2x boost, Jet palette for the
+ * waterfall.  Only the rectangle that changed is pushed to the panel (a full
+ * 411 KB frame over 40 MHz QSPI costs ~82 ms).
  */
 #include "board.h"
 #include "board_pins.h"
 #include "ui.h"
 
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -27,35 +38,52 @@ static const char *TAG = "ui";
 #define W LCD_H_RES
 #define H LCD_V_RES
 
-#define C_BG     0x0000
-#define C_PANEL  0x18E3
-#define C_PANEL_D 0x0861
-#define C_ORANGE 0xFD20
-#define C_TEXT   0xFFFF
-#define C_DIM    0x8410
-#define C_GREEN  0x07E0
-#define C_RED    0xF800
-#define C_BLUE   0x3C1E
+/* ── palette (same source colours as Passport / the web client) ──── */
+#define C_BG      0x0000
+#define C_BAR     0x2965       /* #2a2a2a chrome */
+#define C_BAR_D   0x18E3
+#define C_ORANGE  0xFD20       /* #ffa500 accent rule */
+#define C_FIELD   0x39E7       /* #3a3a3a text field */
+#define C_FIELD_D 0x2104       /* #212121 dim field */
+#define C_ACCENT  0xE380       /* #e87a00 bright orange, small accents */
+#define C_FAINT   0x6A00       /* ~25 % orange */
+#define C_TEXT    0xFFFF
+#define C_DIM     0x8410
+#define C_RED     0xF800
+#define C_GREEN   0x07E0
+#define C_BLUE    0x3C1E       /* #3b82f6 — the trace */
 
-/* element geometry, shared by the draw code and the dirty-rect logic */
-#define Y_TITLE   0
-#define H_TITLE   56
-#define Y_TOUCH   60
-#define H_TOUCH   190
-#define Y_TILT    256
-#define H_TILT    74
-#define Y_MIC     340
-#define H_MIC     46
-#define Y_INFO    392
-#define H_INFO    78
-#define Y_FOOT    (H - 22)
-#define H_FOOT    22
+/* ── layout (scaled from Passport's 240x320) ────────────────────── */
+#define Y_HDR     0
+#define H_HDR     44
+#define Y_FREQ    48
+#define Y_SMET    148
+#define H_SMET    26
+#define Y_LBL     180
+#define Y_PLOT    200
+#define H_PLOT    128
+#define Y_WF      334
+#define H_WF      116
+#define Y_SCALE   456
+#define Y_CHIPS   476
+#define H_CHIPS   (H - Y_CHIPS)
+
+#define SCOPE_FLOOR 71
+#define SCOPE_CEIL  233
+#define FFT_ALPHA   0.30f
+#define FFT_BOOST   2.0f
 
 static uint16_t *s_fb;
+static uint8_t  *s_wf;
+static int       s_wf_head;
+static uint16_t  s_heat[64];
+static float     s_fft[W];
+static bool      s_fft_primed;
 static ui_state_t s_prev;
-static bool s_have_prev;
+static bool      s_have_prev;
+static char      s_toast[40];
 
-/* ── primitives ──────────────────────────────────────────────────── */
+/* ── primitives ─────────────────────────────────────────────────── */
 static void fill(int x, int y, int w, int h, uint16_t c)
 {
     if (x < 0) { w += x; x = 0; }
@@ -69,196 +97,337 @@ static void fill(int x, int y, int w, int h, uint16_t c)
     }
 }
 
-static void box(int x, int y, int w, int h, uint16_t c)
-{
-    fill(x, y, w, 2, c);
-    fill(x, y + h - 2, w, 2, c);
-    fill(x, y, 2, h, c);
-    fill(x + w - 2, y, 2, h, c);
-}
-
 static void txt(const font_t *f, int x, int y, const char *s, uint16_t c)
 {
     font_draw(f, s_fb, W, H, x, y, s, c);
 }
 
-/* ── dirty-rect helper ───────────────────────────────────────────── */
-typedef struct {
-    bool on;
-    int x0, y0, x1, y1;
-} dirty_t;
+static void txt_r(const font_t *f, int xr, int y, const char *s, uint16_t c)
+{
+    txt(f, xr - font_width(f, s), y, s, c);
+}
+
+static void txt_c(const font_t *f, int y, const char *s, uint16_t c)
+{
+    txt(f, (W - font_width(f, s)) / 2, y, s, c);
+}
+
+/* Text on a field plate — the handheld convention, kept by Passport. */
+static void plate(const font_t *f, int x, int y, const char *s, uint16_t fg,
+                  uint16_t bg)
+{
+    int w = font_width(f, s);
+    fill(x - 4, y - 2, w + 8, 18, bg);
+    txt(f, x, y, s, fg);
+}
+
+/* ── Jet palette (identical maths to the web client) ────────────── */
+static void heat_init(void)
+{
+    for (int i = 0; i < 64; i++) {
+        const float v = i / 63.0f;
+        int r, g, b;
+        if (v < 0.125f) {
+            const float u = v / 0.125f;  r = 0; g = 0; b = (int)(128 + u * 127);
+        } else if (v < 0.375f) {
+            const float u = (v - 0.125f) / 0.25f;  r = 0; g = (int)(u * 255); b = 255;
+        } else if (v < 0.625f) {
+            const float u = (v - 0.375f) / 0.25f;  r = (int)(u * 255); g = 255;
+            b = (int)(255 * (1 - u));
+        } else if (v < 0.875f) {
+            const float u = (v - 0.625f) / 0.25f;  r = 255; g = (int)(255 * (1 - u)); b = 0;
+        } else {
+            const float u = (v - 0.875f) / 0.125f; r = (int)(255 * (1 - u * 0.5f)); g = 0; b = 0;
+        }
+        s_heat[i] = (uint16_t)(((r >> 3) << 11) | ((g >> 2) << 5) | (b >> 3));
+    }
+}
+
+static void bins_to_cols(const uint8_t *bins, uint8_t *cols)
+{
+    for (int x = 0; x < W; x++) {
+        int a = (x * MRRC_BINS) / W;
+        int b = ((x + 1) * MRRC_BINS) / W;
+        if (b <= a) b = a + 1;
+        uint8_t m = 0;
+        for (int i = a; i < b && i < MRRC_BINS; i++) if (bins[i] > m) m = bins[i];
+        cols[x] = m;
+    }
+}
+
+#define BINS_TO_IDX(v) \
+    ((int)((v) <= SCOPE_FLOOR ? 0 : ((v) >= SCOPE_CEIL ? 63 : \
+     ((v) - SCOPE_FLOOR) * 63 / (SCOPE_CEIL - SCOPE_FLOOR))))
+
+/* ── dirty rect ─────────────────────────────────────────────────── */
+typedef struct { bool on; int x0, y0, x1, y1; } dirty_t;
 
 static void dirty_add(dirty_t *d, int x, int y, int w, int h)
 {
-    if (!d->on) {
-        d->on = true;
-        d->x0 = x; d->y0 = y; d->x1 = x + w; d->y1 = y + h;
-        return;
-    }
+    if (!d->on) { d->on = true; d->x0 = x; d->y0 = y; d->x1 = x + w; d->y1 = y + h; return; }
     if (x < d->x0) d->x0 = x;
     if (y < d->y0) d->y0 = y;
     if (x + w > d->x1) d->x1 = x + w;
     if (y + h > d->y1) d->y1 = y + h;
 }
 
-/* ── sections ────────────────────────────────────────────────────── */
-static void draw_title(const ui_state_t *st, dirty_t *d)
+/* ── chrome bar ─────────────────────────────────────────────────── */
+static void draw_rssi(int x, int y, int rssi)
 {
-    fill(0, Y_TITLE, W, H_TITLE, C_PANEL);
-    fill(0, H_TITLE - 2, W, 2, C_ORANGE);
-    txt(&font_ui, 16, 14, "MRRC · AMOLED 2.06", C_TEXT);
+    int bars = rssi > -55 ? 4 : rssi > -67 ? 3 : rssi > -75 ? 2 : 1;
+    for (int i = 0; i < 4; i++) {
+        int h = 5 + i * 4;
+        fill(x + i * 5, y + 20 - h, 3, h, i < bars ? C_GREEN : C_BAR_D);
+    }
+}
+
+static void draw_top(const ui_state_t *st, dirty_t *d)
+{
+    fill(0, Y_HDR, W, H_HDR, C_BAR);
+    fill(0, H_HDR - 2, W, 2, C_ORANGE);          /* accent rule */
+
+    const char *mode = st->mode_name[0] ? st->mode_name : "---";
+    int mw = font_width(&font_ui, mode) + 18;
+    fill(6, 8, mw, 28, C_ORANGE);
+    txt(&font_ui, 15, 10, mode, C_TEXT);
+
+    int xr = W - 8;
+    draw_rssi(xr - 20, 10, st->rssi);
+    xr -= 30;
 
     char b[24];
-    if (st->rtc_ok) {
-        snprintf(b, sizeof b, "%02u:%02u:%02u", st->rtc.hour, st->rtc.min, st->rtc.sec);
-    } else {
-        snprintf(b, sizeof b, "--:--:--");
+    if (st->battery_pct >= 0) {
+        snprintf(b, sizeof b, "%d%%", st->battery_pct);
+        txt_r(&font_ui, xr, 10, b, st->battery_pct < 20 ? C_RED : C_TEXT);
+        xr -= font_width(&font_ui, b) + 16;
     }
-    txt(&font_ui, W - 16 - font_width(&font_ui, b), 14, b, C_ORANGE);
-    dirty_add(d, 0, Y_TITLE, W, H_TITLE);
+    snprintf(b, sizeof b, "VFO %c", st->vfo ? st->vfo : 'A');
+    txt_r(&font_ui, xr, 10, b, C_TEXT);
+    xr -= font_width(&font_ui, b) + 16;
+
+    snprintf(b, sizeof b, "%02u:%02u", st->rtc_hour, st->rtc_min);
+    txt_r(&font_ui, xr, 10, b, C_DIM);
+
+    dirty_add(d, 0, Y_HDR, W, H_HDR);
 }
 
-static void draw_touch(const ui_state_t *st, dirty_t *d)
+static void draw_frequency(const ui_state_t *st, dirty_t *d)
 {
-    int cx0 = 8, cy0 = Y_TOUCH, cw = W - 16, ch = H_TOUCH;
-    fill(cx0 + 2, cy0 + 2, cw - 4, ch - 4, C_BG);
-    box(cx0, cy0, cw, ch, C_PANEL);
+    char b[24];
+    snprintf(b, sizeof b, "%ld.%03ld.%03ld", (long)(st->freq_hz / 1000000),
+             (long)((st->freq_hz / 1000) % 1000), (long)(st->freq_hz % 1000));
+    txt_c(&font_big, Y_FREQ, b, st->tx_status > 0 ? C_RED : C_TEXT);
+    dirty_add(d, 0, Y_FREQ, W, Y_SMET - Y_FREQ);
+}
 
-    if (st->touch_down) {
-        /* crosshair inside the pad */
-        int px = 10 + (st->tx * (cw - 20)) / W;
-        int py = cy0 + 10 + (st->ty * (ch - 20)) / H;
-        fill(px - 26, py - 1, 52, 2, C_ORANGE);
-        fill(px - 1, py - 26, 2, 52, C_ORANGE);
-        char b[40];
-        snprintf(b, sizeof b, "%u , %u", st->tx, st->ty);
-        txt(&font_small, cx0 + 10, cy0 + ch - 26, b, C_TEXT);
-    } else {
-        txt(&font_small, cx0 + 10, cy0 + ch - 26, "touch the panel", C_DIM);
+/* S-unit text, a segmented S-meter bar, then FIL and AF on the same line —
+ * exactly the Passport row. */
+static void draw_smeter(const ui_state_t *st, dirty_t *d)
+{
+    fill(0, Y_SMET, W, Y_LBL - Y_SMET, C_BG);
+    char b[24];
+
+    int x = 8;
+    snprintf(b, sizeof b, "%s", st->s_unit[0] ? st->s_unit : "-");
+    plate(&font_small, x, Y_SMET + 4, b, C_TEXT, C_FIELD);
+    x += font_width(&font_small, b) + 16;
+
+    /* 12 segments, filled from s_meter (0..255) */
+    const int segs = 12, seg_w = 14, seg_gap = 3;
+    int bar_w = segs * (seg_w + seg_gap);
+    int filled = (st->s_meter * segs) / 256;
+    for (int i = 0; i < segs; i++) {
+        fill(x + i * (seg_w + seg_gap), Y_SMET + 5, seg_w, 14,
+             i < filled ? C_ACCENT : C_FIELD_D);
     }
-    dirty_add(d, cx0, cy0, cw, ch);
-}
+    x += bar_w + 18;
 
-static void draw_tilt(const ui_state_t *st, dirty_t *d)
-{
-    int x0 = 8, y0 = Y_TILT, w = W - 16, h = H_TILT;
-    fill(x0 + 2, y0 + 2, w - 4, h - 4, C_BG);
-    box(x0, y0, w, h, C_PANEL);
-    txt(&font_small, x0 + 10, y0 + 6, "IMU", C_DIM);
-
-    if (st->imu_ok) {
-        /* gravity dot: 4 g full scale across half the pad */
-        int cx = x0 + w / 2, cy = y0 + h / 2 + 6;
-        int px = cx + (st->ax * (w / 2 - 12)) / 4000;
-        int py = cy + (st->ay * (h / 2 - 12)) / 4000;
-        if (px < x0 + 8) px = x0 + 8;
-        if (px > x0 + w - 8) px = x0 + w - 8;
-        if (py < y0 + 18) py = y0 + 18;
-        if (py > y0 + h - 8) py = y0 + h - 8;
-        fill(px - 7, py - 7, 14, 14, C_BLUE);
-        char b[48];
-        snprintf(b, sizeof b, "%+ld %+ld %+ld mg", (long)st->ax, (long)st->ay,
-                 (long)st->az);
-        txt(&font_small, x0 + 10, y0 + h - 00 - 20, b, C_DIM);
+    if (st->filter_hz > 0) {
+        snprintf(b, sizeof b, "FIL %d.%dK", st->filter_hz / 1000,
+                 (st->filter_hz % 1000) / 100);
     } else {
-        txt(&font_small, x0 + 10, y0 + h - 20, "IMU not found", C_RED);
+        snprintf(b, sizeof b, "FIL -");
     }
-    dirty_add(d, x0, y0, w, h);
+    plate(&font_small, x, Y_SMET + 4, b, C_TEXT, C_FIELD);
+    x += font_width(&font_small, b) + 16;
+
+    snprintf(b, sizeof b, "AF %d", st->af_gain);
+    if (x + font_width(&font_small, b) + 8 < W) {
+        plate(&font_small, x, Y_SMET + 4, b, C_TEXT, C_FIELD);
+    }
+    dirty_add(d, 0, Y_SMET, W, Y_LBL - Y_SMET);
 }
 
-static void draw_mic(const ui_state_t *st, dirty_t *d)
+/* "SPECTRUM SCOPE" left, span right. */
+static void draw_scope_label(const ui_state_t *st, dirty_t *d)
 {
-    int x0 = 8, y0 = Y_MIC;
-    char b[40];
-    snprintf(b, sizeof b, "MIC %d%%", st->mic_pct);
-    txt(&font_small, x0 + 4, y0, b, C_TEXT);
+    fill(0, Y_LBL, W, Y_PLOT - Y_LBL, C_BG);
+    txt(&font_small, 8, Y_LBL + 2, "SPECTRUM SCOPE", C_DIM);
 
-    int bx = x0 + 4, by = y0 + 22, bw = W - 24, bh = 20;
-    fill(bx, by, bw, bh, C_PANEL);
-    int lw = (bw - 4) * st->mic_pct / 100;
-    if (lw > 0) fill(bx + 2, by + 2, lw, bh - 4, st->mic_pct > 85 ? C_RED : C_GREEN);
-    dirty_add(d, x0, y0, W - 8, H_MIC - 6);
+    char b[16];
+    int32_t sp = st->span_hz;
+    if (sp >= 1000000) snprintf(b, sizeof b, "%ldM", (long)(sp / 1000000));
+    else snprintf(b, sizeof b, "%ldK", (long)(sp / 1000));
+    txt_r(&font_small, W - 8, Y_LBL + 2, b, C_DIM);
+    dirty_add(d, 0, Y_LBL, W, Y_PLOT - Y_LBL);
 }
 
-static void draw_info(const ui_state_t *st, dirty_t *d)
+static void draw_plot(bool tx)
 {
-    fill(0, Y_INFO, W, H_INFO, C_BG);
-    char b[64];
-    int x = 20, y = Y_INFO + 4;
-
-    snprintf(b, sizeof b, "BAT %d%%", st->battery_pct);
-    txt(&font_ui, x, y, b, st->battery_pct < 20 ? C_RED : C_TEXT);
-
-    snprintf(b, sizeof b, "%s%s", st->vbus ? "VBUS" : "BATT",
-             st->charging ? " · CHARGING" : "");
-    txt(&font_small, x, y + 34, b, st->charging ? C_GREEN : C_DIM);
-
-    snprintf(b, sizeof b, "%.1f fps   heap %uk", st->fps, (unsigned)(st->heap / 1024));
-    txt(&font_small, x, y + 56, b, C_DIM);
-    dirty_add(d, 0, Y_INFO, W, H_INFO);
+    fill(0, Y_PLOT, W, H_PLOT, C_BG);
+    int yprev = -1;
+    for (int x = 0; x < W; x++) {
+        float mapped = (s_fft[x] - (float)SCOPE_FLOOR) /
+                       (float)(SCOPE_CEIL - SCOPE_FLOOR) * FFT_BOOST;
+        if (mapped < 0.0f) mapped = 0.0f;
+        if (mapped > 1.0f) mapped = 1.0f;
+        int y = Y_PLOT + (H_PLOT - 1) - (int)(mapped * (H_PLOT - 1));
+        uint16_t tc = tx ? C_RED : C_BLUE;
+        if (yprev < 0) {
+            s_fb[y * W + x] = tc;
+        } else {
+            int a = y < yprev ? y : yprev;
+            int b = y < yprev ? yprev : y;
+            for (int yy = a; yy <= b; yy++) s_fb[yy * W + x] = tc;
+            if (b + 1 < Y_PLOT + H_PLOT) s_fb[(b + 1) * W + x] = tc;
+        }
+        yprev = y;
+    }
+    /* centre marker: the radio runs CENTER mode, VFO == scope centre */
+    for (int y = Y_PLOT; y < Y_PLOT + H_PLOT; y += 6) {
+        uint16_t *p = &s_fb[y * W + W / 2];
+        if (*p == C_BG) *p = C_BAR_D;
+    }
 }
 
-static void draw_footer(const ui_state_t *st, dirty_t *d)
+static void draw_waterfall(const uint8_t *idx)
 {
-    fill(0, Y_FOOT, W, H_FOOT, C_PANEL);
-    char b[32];
-    snprintf(b, sizeof b, "touch: %s", st->touch_name);
-    txt(&font_small, 10, Y_FOOT + 3, b, C_DIM);
-    snprintf(b, sizeof b, "imu %s", st->imu_ok ? "ok" : "-");
-    txt(&font_small, W - 10 - font_width(&font_small, b), Y_FOOT + 3, b,
-        st->imu_ok ? C_GREEN : C_RED);
-    dirty_add(d, 0, Y_FOOT, W, H_FOOT);
+    s_wf_head = (s_wf_head + 1) % H_WF;
+    memcpy(s_wf + s_wf_head * W, idx, W);
+    /* newest row on top, as in the Passport */
+    for (int r = 0; r < H_WF; r++) {
+        int k = (s_wf_head - r + H_WF) % H_WF;
+        const uint8_t *src = s_wf + k * W;
+        uint16_t *dst = s_fb + (Y_WF + r) * W;
+        for (int x = 0; x < W; x++) dst[x] = s_heat[src[x]];
+    }
+}
+
+static void fmt_mhz(char *out, size_t n, int32_t hz)
+{
+    if (hz < 0) hz = 0;
+    snprintf(out, n, "%ld.%03ld", (long)(hz / 1000000), (long)((hz / 1000) % 1000));
+}
+
+static void draw_scale(const ui_state_t *st, dirty_t *d)
+{
+    fill(0, Y_SCALE, W, Y_CHIPS - Y_SCALE, C_BG);
+    int32_t half = st->span_hz / 2;
+    char b[16];
+
+    fmt_mhz(b, sizeof b, st->freq_hz - half);
+    txt(&font_small, 8, Y_SCALE, b, C_DIM);
+
+    fmt_mhz(b, sizeof b, st->freq_hz);
+    txt_c(&font_small, Y_SCALE, b, C_TEXT);
+
+    fmt_mhz(b, sizeof b, st->freq_hz + half);
+    txt_r(&font_small, W - 8, Y_SCALE, b, C_DIM);
+    dirty_add(d, 0, Y_SCALE, W, Y_CHIPS - Y_SCALE);
+}
+
+/* chips bar: knob mode | RX or TX seconds | link, on one flat bar. */
+static void draw_chips(const ui_state_t *st, dirty_t *d)
+{
+    fill(0, Y_CHIPS, W, H_CHIPS, C_BAR);
+    char b[24];
+
+    snprintf(b, sizeof b, "%s", st->ui_mode_vol ? "VOL" : "FREQ");
+    plate(&font_small, 10, Y_CHIPS + 6, b,
+          st->ui_mode_vol ? C_TEXT : C_TEXT,
+          st->ui_mode_vol ? C_ACCENT : C_FIELD);
+
+    if (st->tx_status > 0) {
+        snprintf(b, sizeof b, "TX %d", st->tx_secs);
+        txt_c(&font_small, Y_CHIPS + 6, b, C_RED);
+    } else {
+        txt_c(&font_small, Y_CHIPS + 6, "RX", C_TEXT);
+    }
+
+    snprintf(b, sizeof b, "%s", st->link_up ? "LINK" : "noSRV");
+    txt_r(&font_small, W - 10, Y_CHIPS + 6, b, st->link_up ? C_TEXT : C_RED);
+    dirty_add(d, 0, Y_CHIPS, W, H_CHIPS);
+}
+
+/* ── entry points ───────────────────────────────────────────────── */
+void ui_toast(const char *msg)
+{
+    snprintf(s_toast, sizeof s_toast, "%s", msg ? msg : "");
 }
 
 bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
 {
     if (!s_fb) return false;
 
-    /* Which sections changed since the last frame?  Comparing the state is far
-     * cheaper than diffing 411 KB, and it keeps the flush honest. */
     bool all = !s_have_prev;
-    bool title = all, touch = all, tilt = all, mic = all, info = all, foot = all;
-    if (!all) {
-        title = st->rtc.sec != s_prev.rtc.sec;
-        touch = st->touch_down != s_prev.touch_down || st->tx != s_prev.tx ||
-                st->ty != s_prev.ty;
-        tilt  = st->ax != s_prev.ax || st->ay != s_prev.ay || st->az != s_prev.az;
-        mic   = st->mic_pct != s_prev.mic_pct;
-        info  = st->battery_pct != s_prev.battery_pct || st->vbus != s_prev.vbus ||
-                st->charging != s_prev.charging ||
-                (st->frames / 10) != (s_prev.frames / 10);
-        foot  = all;
-    }
-    bool any = all || title || touch || tilt || mic || info || foot;
-    if (!any) return false;
+    bool spec = all || st->spec_seq != s_prev.spec_seq;
 
     dirty_t d = { .on = false };
-    if (all) {
-        fill(0, 0, W, H, C_BG);
+    if (all) fill(0, 0, W, H, C_BG);
+
+    if (spec) {
+        uint8_t cols[W], idx[W];
+        bins_to_cols(st->spec, cols);
+        for (int x = 0; x < W; x++) {
+            idx[x] = (uint8_t)BINS_TO_IDX(cols[x]);
+            if (!s_fft_primed) s_fft[x] = (float)cols[x];
+            else s_fft[x] = s_fft[x] * (1.0f - FFT_ALPHA) + (float)cols[x] * FFT_ALPHA;
+        }
+        s_fft_primed = true;
+        draw_plot(st->tx_status > 0);
+        draw_waterfall(idx);
+        dirty_add(&d, 0, Y_PLOT, W, (Y_WF + H_WF) - Y_PLOT);
     }
-    if (title) draw_title(st, &d);
-    if (touch) draw_touch(st, &d);
-    if (tilt)  draw_tilt(st, &d);
-    if (mic)   draw_mic(st, &d);
-    if (info)  draw_info(st, &d);
-    if (foot)  draw_footer(st, &d);
+    if (all || st->clock_sec != s_prev.clock_sec || st->battery_pct != s_prev.battery_pct ||
+        st->rssi != s_prev.rssi) {
+        draw_top(st, &d);
+    }
+    if (all || st->freq_hz != s_prev.freq_hz || st->tx_status != s_prev.tx_status) {
+        draw_frequency(st, &d);
+    }
+    if (all || st->s_meter != s_prev.s_meter || st->s_unit[0] != s_prev.s_unit[0] ||
+        st->filter_hz != s_prev.filter_hz || st->af_gain != s_prev.af_gain) {
+        draw_smeter(st, &d);
+    }
+    if (all || st->span_hz != s_prev.span_hz) {
+        draw_scope_label(st, &d);
+        draw_scale(st, &d);
+    }
+    if (all || st->tx_status != s_prev.tx_status || st->tx_secs != s_prev.tx_secs ||
+        st->link_up != s_prev.link_up || st->ui_mode_vol != s_prev.ui_mode_vol) {
+        draw_chips(st, &d);
+    }
 
     s_prev = *st;
     s_have_prev = true;
 
+    if (!d.on) return false;
     if (dx) *dx = d.x0;
     if (dy) *dy = d.y0;
     if (dw) *dw = d.x1 - d.x0;
     if (dh) *dh = d.y1 - d.y0;
-    return d.on;
+    return true;
 }
 
 void ui_start(void)
 {
     s_fb = board_display_fb();
-    if (!s_fb) {
-        ESP_LOGE(TAG, "no framebuffer");
+    s_wf = board_psram_alloc((size_t)H_WF * W);
+    if (!s_fb || !s_wf) {
+        ESP_LOGE(TAG, "UI buffers missing (fb=%p wf=%p)", s_fb, s_wf);
         return;
     }
-    ESP_LOGI(TAG, "UI up: %dx%d (dirty-rect flush)", W, H);
+    memset(s_wf, 0, (size_t)H_WF * W);
+    heat_init();
+    ESP_LOGI(TAG, "Passport-style UI up: %dx%d, waterfall %d rows", W, H, H_WF);
 }
