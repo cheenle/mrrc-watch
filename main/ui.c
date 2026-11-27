@@ -54,19 +54,20 @@ static const char *TAG = "ui";
 #define C_BLUE    0x3C1E       /* #3b82f6 — the trace */
 
 /* ── layout (scaled from Passport's 240x320) ────────────────────── */
-#define Y_HDR     0
-#define H_HDR     44
-#define Y_FREQ    48
-#define Y_SMET    148
-#define H_SMET    26
-#define Y_LBL     180
-#define Y_PLOT    200
-#define H_PLOT    128
-#define Y_WF      334
-#define H_WF      116
-#define Y_SCALE   456
-#define Y_CHIPS   476
-#define H_CHIPS   (H - Y_CHIPS)
+#define MX        44            /* side margin inside the top/bottom bars */
+#define Y_HDR     24            /* first row whose inset is < MX */
+#define H_HDR     42
+#define Y_FREQ    72
+#define Y_SMET    172
+#define H_SMET    28
+#define Y_LBL     206
+#define Y_PLOT    228
+#define H_PLOT    110
+#define Y_WF      342
+#define H_WF      69
+#define Y_SCALE   414
+#define Y_CHIPS   434
+#define H_CHIPS   (476 - Y_CHIPS)
 
 #define SCOPE_FLOOR 71
 #define SCOPE_CEIL  233
@@ -110,6 +111,68 @@ static void txt_r(const font_t *f, int xr, int y, const char *s, uint16_t c)
 static void txt_c(const font_t *f, int y, const char *s, uint16_t c)
 {
     txt(f, (W - font_width(f, s)) / 2, y, s, c);
+}
+
+/* ── rounded panel geometry ──────────────────────────────────────
+ * The AMOLED is a watch panel: 410x502 px over 33.09x41.51 mm with a 9.2 mm
+ * corner radius (numbers straight out of Waveshare's
+ * examples/esp-idf/04_Immersive_block/main/main.c: SCREEN_WIDTH_MM,
+ * SCREEN_HEIGHT_MM, CORNER_RADIUS_MM).
+ *
+ *   px/mm      = min(410/33.09, 502/41.51) = 12.09
+ *   corner R   = 9.2 mm x 12.09 = 111 px — 27 % of the screen width
+ *
+ * What that costs per row (visible span):
+ *   y=  0  x in [111,298]     y= 24  [ 42,367]     y= 50  [ 18,391]
+ *   y= 68  x in [  9,400]     y=111  [  0,409]  <- full width from here
+ *   y=478  x in [ 44,365]     y=490  [ 63,346]
+ *
+ * So the first ~23 px and the last ~23 px of the panel are unusable at the
+ * edges, and a full-width bar at y=0 would lose its text entirely.  The layout
+ * below therefore starts its top bar at y=24 and ends the bottom bar at y=476,
+ * and every row that is drawn near a corner is inset by corner_inset(y). */
+#define CORNER_R 111
+
+/* Horizontal inset of the visible area at row y (0 in the middle band). */
+static int corner_inset(int y)
+{
+    int dy;
+    if (y < CORNER_R)                    dy = CORNER_R - y;
+    else if (y > H - 1 - CORNER_R)       dy = y - (H - 1 - CORNER_R);
+    else                                 return 0;
+    int r2 = CORNER_R * CORNER_R - dy * dy;
+    if (r2 <= 0) return CORNER_R;
+    return CORNER_R - (int)sqrtf((float)r2);
+}
+
+/* Horizontal band that follows the panel's curve. */
+static void band(int y, int h, uint16_t c)
+{
+    for (int r = 0; r < h; r++) {
+        int row = y + r;
+        int ins = corner_inset(row);
+        if (W - 2 * ins > 0) fill(ins, row, W - 2 * ins, 1, c);
+    }
+}
+
+/* Black out everything outside the rounded rect: the panel cannot show it, and
+ * leaving the framebuffer's content there bleeds a lighter grey into the bezel
+ * on some units. */
+static void mask_corners(void)
+{
+    for (int y = 0; y < CORNER_R; y++) {
+        int ins = corner_inset(y);
+        if (ins > 0) {
+            fill(0, y, ins, 1, C_BG);
+            fill(W - ins, y, ins, 1, C_BG);
+        }
+        int yb = H - 1 - y;
+        ins = corner_inset(yb);
+        if (ins > 0) {
+            fill(0, yb, ins, 1, C_BG);
+            fill(W - ins, yb, ins, 1, C_BG);
+        }
+    }
 }
 
 /* Text on a field plate — the handheld convention, kept by Passport. */
@@ -183,30 +246,36 @@ static void draw_rssi(int x, int y, int rssi)
 
 static void draw_top(const ui_state_t *st, dirty_t *d)
 {
-    fill(0, Y_HDR, W, H_HDR, C_BAR);
-    fill(0, H_HDR - 2, W, 2, C_ORANGE);          /* accent rule */
+    band(Y_HDR, H_HDR, C_BAR);
+    for (int x = 0; x < W; x++) {
+        int y = Y_HDR + H_HDR - 2;
+        if (x >= corner_inset(y) && x < W - corner_inset(y)) {
+            s_fb[y * W + x] = C_ORANGE;          /* accent rule */
+            s_fb[(y + 1) * W + x] = C_ORANGE;
+        }
+    }
 
     const char *mode = st->mode_name[0] ? st->mode_name : "---";
     int mw = font_width(&font_ui, mode) + 18;
-    fill(6, 8, mw, 28, C_ORANGE);
-    txt(&font_ui, 15, 10, mode, C_TEXT);
+    fill(MX, Y_HDR + 6, mw, 28, C_ORANGE);
+    txt(&font_ui, MX + 9, Y_HDR + 8, mode, C_TEXT);
 
-    int xr = W - 8;
-    draw_rssi(xr - 20, 10, st->rssi);
+    int xr = W - MX;
+    draw_rssi(xr - 20, Y_HDR + 8, st->rssi);
     xr -= 30;
 
     char b[24];
     if (st->battery_pct >= 0) {
         snprintf(b, sizeof b, "%d%%", st->battery_pct);
-        txt_r(&font_ui, xr, 10, b, st->battery_pct < 20 ? C_RED : C_TEXT);
+        txt_r(&font_ui, xr, Y_HDR + 8, b, st->battery_pct < 20 ? C_RED : C_TEXT);
         xr -= font_width(&font_ui, b) + 16;
     }
     snprintf(b, sizeof b, "VFO %c", st->vfo ? st->vfo : 'A');
-    txt_r(&font_ui, xr, 10, b, C_TEXT);
+    txt_r(&font_ui, xr, Y_HDR + 8, b, C_TEXT);
     xr -= font_width(&font_ui, b) + 16;
 
     snprintf(b, sizeof b, "%02u:%02u", st->rtc_hour, st->rtc_min);
-    txt_r(&font_ui, xr, 10, b, C_DIM);
+    txt_r(&font_ui, xr, Y_HDR + 8, b, C_DIM);
 
     dirty_add(d, 0, Y_HDR, W, H_HDR);
 }
@@ -309,7 +378,8 @@ static void draw_waterfall(const uint8_t *idx)
         int k = (s_wf_head - r + H_WF) % H_WF;
         const uint8_t *src = s_wf + k * W;
         uint16_t *dst = s_fb + (Y_WF + r) * W;
-        for (int x = 0; x < W; x++) dst[x] = s_heat[src[x]];
+        const int ins = corner_inset(Y_WF + r);
+        for (int x = ins; x < W - ins; x++) dst[x] = s_heat[src[x]];
     }
 }
 
@@ -324,38 +394,39 @@ static void draw_scale(const ui_state_t *st, dirty_t *d)
     fill(0, Y_SCALE, W, Y_CHIPS - Y_SCALE, C_BG);
     int32_t half = st->span_hz / 2;
     char b[16];
+    const int ins = corner_inset(Y_SCALE) + 8;
 
     fmt_mhz(b, sizeof b, st->freq_hz - half);
-    txt(&font_small, 8, Y_SCALE, b, C_DIM);
+    txt(&font_small, ins, Y_SCALE, b, C_DIM);
 
     fmt_mhz(b, sizeof b, st->freq_hz);
     txt_c(&font_small, Y_SCALE, b, C_TEXT);
 
     fmt_mhz(b, sizeof b, st->freq_hz + half);
-    txt_r(&font_small, W - 8, Y_SCALE, b, C_DIM);
+    txt_r(&font_small, W - ins, Y_SCALE, b, C_DIM);
     dirty_add(d, 0, Y_SCALE, W, Y_CHIPS - Y_SCALE);
 }
 
 /* chips bar: knob mode | RX or TX seconds | link, on one flat bar. */
 static void draw_chips(const ui_state_t *st, dirty_t *d)
 {
-    fill(0, Y_CHIPS, W, H_CHIPS, C_BAR);
+    band(Y_CHIPS, H_CHIPS, C_BAR);
     char b[24];
+    const int ty = Y_CHIPS + 8;
 
     snprintf(b, sizeof b, "%s", st->ui_mode_vol ? "VOL" : "FREQ");
-    plate(&font_small, 10, Y_CHIPS + 6, b,
-          st->ui_mode_vol ? C_TEXT : C_TEXT,
+    plate(&font_small, MX - 12, ty, b, C_TEXT,
           st->ui_mode_vol ? C_ACCENT : C_FIELD);
 
     if (st->tx_status > 0) {
         snprintf(b, sizeof b, "TX %d", st->tx_secs);
-        txt_c(&font_small, Y_CHIPS + 6, b, C_RED);
+        txt_c(&font_small, ty, b, C_RED);
     } else {
-        txt_c(&font_small, Y_CHIPS + 6, "RX", C_TEXT);
+        txt_c(&font_small, ty, "RX", C_TEXT);
     }
 
     snprintf(b, sizeof b, "%s", st->link_up ? "LINK" : "noSRV");
-    txt_r(&font_small, W - 10, Y_CHIPS + 6, b, st->link_up ? C_TEXT : C_RED);
+    txt_r(&font_small, W - MX + 12, ty, b, st->link_up ? C_TEXT : C_RED);
     dirty_add(d, 0, Y_CHIPS, W, H_CHIPS);
 }
 
@@ -407,6 +478,8 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
         st->link_up != s_prev.link_up || st->ui_mode_vol != s_prev.ui_mode_vol) {
         draw_chips(st, &d);
     }
+
+    if (spec) mask_corners();       /* keeps the draw off the bezel curve */
 
     s_prev = *st;
     s_have_prev = true;

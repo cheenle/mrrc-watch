@@ -30,6 +30,34 @@ brings up every peripheral and proves each one on screen, without LVGL.
 | RTC PCF85063ATL | ✅ | ticks (verified 2 s/2 s), survives reboots |
 | SD card | ⬜ | not driven yet |
 
+### The panel is round-cornered — R = 111 px
+
+From Waveshare's own `examples/esp-idf/04_Immersive_block/main/main.c`:
+`SCREEN_WIDTH_MM 33.09`, `SCREEN_HEIGHT_MM 41.51`, `CORNER_RADIUS_MM 9.2`.
+For 410 × 502 px that is 12.09 px/mm and **a 111 px corner radius — 27 % of the
+screen width**. Measured visible span per row:
+
+| y | visible x | usable for text |
+|---|---|---|
+| 0 | 111 … 298 | nothing left of x=111 |
+| 24 | 42 … 367 | from x=44 |
+| 50 | 18 … 391 | from x=20 |
+| 111 … 390 | 0 … 409 | full width |
+| 478 | 44 … 365 | up to x=365 |
+| 490 | 63 … 346 | up to x=346 |
+
+Consequences baked into `ui.c`:
+
+* the top bar starts at **y = 24** and the bottom bar ends at **y = 476** —
+  a full-width bar at y = 0 would lose its text entirely (`inset = 111`);
+* bars are filled row by row with `corner_inset(y)`, so they follow the curve
+  instead of being clipped by it;
+* side text inside those bars sits at `MX = 44` px, and the scale labels use
+  `corner_inset(Y_SCALE) + 8`;
+* `mask_corners()` blacks out everything outside the rounded rect, so no
+  framebuffer content bleeds into the bezel;
+* waterfall rows near the bottom curve are drawn between the insets.
+
 ### Things this board does differently
 
 * The I2S bus must run at **16 kHz with the mic in 2-channel mode** — that is
