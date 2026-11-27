@@ -200,6 +200,29 @@ void app_main(void)
         st.tx_secs = radio.tx_status ? (int)((now - t_tx_start) / 1000) : 0;
         frames++;
 
+#ifdef CONFIG_MRRC_PTT_SELFTEST
+        /* Bench self-test: key for 3 s, once, 25 s in.  This exists because the
+         * first transmit attempt took the firmware down (TX frame buffer was
+         * 318 bytes too small) and a button press cannot be scripted. */
+        {
+            static int stage;
+            if (stage == 0 && now > 25000) {
+                stage = 1;
+                ESP_LOGW(TAG, "SELFTEST: PTT on");
+                mrrc_net_set_ptt(true);
+                mrrc_audio_tx_start();
+                ptt_on = true;
+                t_tx_start = now;
+            } else if (stage == 1 && now > 28000) {
+                stage = 2;
+                ESP_LOGW(TAG, "SELFTEST: PTT off");
+                mrrc_audio_tx_stop();
+                mrrc_net_set_ptt(false);
+                ptt_on = false;
+            }
+        }
+#endif
+
         /* ── keys: BOOT long = PTT, PWR click = FREQ/VOL ─────────── */
         input_event_t ev;
         while ((ev = board_input_get_event()) != INPUT_NONE) {
@@ -260,6 +283,9 @@ void app_main(void)
                      20.0f * log10f((float)(mic_peak > 0 ? mic_peak : 1) / 32768.0f),
                      imu_ok, (int)st.ax, (int)st.ay, (int)st.az, st.rtc_hour, st.rtc_min,
                      touch_hits, touch_reads, st.fps, (unsigned)esp_get_free_heap_size());
+            ESP_LOGI(TAG, "heap=%u min=%u internal=%u", (unsigned)esp_get_free_heap_size(),
+                     (unsigned)esp_get_minimum_free_heap_size(),
+                     (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
         }
 
         vTaskDelay(pdMS_TO_TICKS(80));   /* ~12 fps scope cadence */

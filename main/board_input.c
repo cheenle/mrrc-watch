@@ -39,14 +39,28 @@ static int64_t now_ms(void) { return esp_timer_get_time() / 1000; }
 
 static void input_task(void *arg)
 {
-    gpio_config_t io = {
-        .pin_bit_mask = (1ULL << PIN_BTN_BOOT) | (1ULL << PIN_BTN_PWR),
+    /* One pull direction per pin.  Configuring both pulls on a single pad is
+     * what made the transmitter key itself: BOOT (active low) wants a pull-up,
+     * PWR (active high) wants a pull-down, and enabling both on the same pin
+     * left it reading "pressed" often enough to fire PTT on its own (measured:
+     * PTT ON/OFF pairs with nobody touching the board). */
+    gpio_config_t boot_io = {
+        .pin_bit_mask = 1ULL << PIN_BTN_BOOT,
         .mode = GPIO_MODE_INPUT,
-        .pull_up_en = GPIO_PULLUP_ENABLE,      /* BOOT is active low */
-        .pull_down_en = GPIO_PULLDOWN_ENABLE,  /* PWR reads high when pressed */
+        .pull_up_en = GPIO_PULLUP_ENABLE,
+        .pull_down_en = GPIO_PULLDOWN_DISABLE,
         .intr_type = GPIO_INTR_DISABLE,
     };
-    gpio_config(&io);
+    gpio_config(&boot_io);
+
+    gpio_config_t pwr_io = {
+        .pin_bit_mask = 1ULL << PIN_BTN_PWR,
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = GPIO_PULLUP_DISABLE,
+        .pull_down_en = GPIO_PULLDOWN_ENABLE,
+        .intr_type = GPIO_INTR_DISABLE,
+    };
+    gpio_config(&pwr_io);
 
     bool boot_down = false, boot_fired = false;
     bool pwr_down = false, pwr_fired = false;
@@ -83,8 +97,9 @@ void board_input_init(void)
 {
     s_q = xQueueCreate(16, sizeof(input_event_t));
     xTaskCreatePinnedToCore(input_task, "btn", 3072, NULL, 6, NULL, 0);
-    ESP_LOGI(TAG, "buttons: BOOT gpio%d (long = PTT), PWR gpio%d (click = mode)",
-             PIN_BTN_BOOT, PIN_BTN_PWR);
+    ESP_LOGI(TAG, "buttons: BOOT gpio%d=%d (long = PTT), PWR gpio%d=%d (click = mode)",
+             PIN_BTN_BOOT, gpio_get_level(PIN_BTN_BOOT),
+             PIN_BTN_PWR, gpio_get_level(PIN_BTN_PWR));
 }
 
 input_event_t board_input_get_event(void)

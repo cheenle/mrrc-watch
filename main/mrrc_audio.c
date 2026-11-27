@@ -45,6 +45,7 @@ static int64_t           s_last_feed_us;
 static volatile bool     s_drain_req;
 
 static uint32_t s_play_frames, s_tx_frames, s_drop_tx, s_underruns;
+static volatile TaskHandle_t s_tx_task;   /* one uplink task at a time */
 
 /* ── ring buffer ─────────────────────────────────────────────────── */
 static size_t rb_free(void) { return RB_BYTES - s_used; }
@@ -144,9 +145,16 @@ static void play_task(void *arg)
 static void tx_task(void *arg)
 {
     /* [0] channel, [1] codec tag, [2..] samples — one buffer, as the Passport
-     * builds it (allocating per frame is what starved the C3). */
-    static int16_t buf[2 + FRAME / 2];      /* 2 int16 slots = 4 header bytes */
-    uint8_t *b = (uint8_t *)buf;
+     * builds it (allocating per frame is what starved the C3).
+     *
+     * Sizing this wrong is not a subtle bug: the first version declared
+     * `int16_t buf[2 + FRAME/2]` = 324 bytes for a 642-byte frame, so the first
+     * microphone read wrote 318 bytes past the end of the array and took the
+     * firmware down the moment PTT was pressed.  The assert below makes that
+     * mistake a build error instead of a crash. */
+    static uint8_t buf[2 + FRAME * sizeof(int16_t)];
+    _Static_assert(sizeof buf == 2 + FRAME * 2, "TX frame size must be header + PCM");
+    uint8_t *b = buf;
     int16_t *pcm = (int16_t *)(b + 2);
     b[0] = AUDIO_CHAN_TX;
     b[1] = AUDIO_TAG_16K;
@@ -173,17 +181,27 @@ static void tx_task(void *arg)
         else vTaskDelay(pdMS_TO_TICKS(20));
     }
     s_tx_want = false;
+    s_tx_task = NULL;
     vTaskDelete(NULL);
 }
 
 void mrrc_audio_tx_start(void)
 {
-    if (s_tx_want) return;
+    /* Guard on the task handle, not on s_tx_want: a fast press-release-press
+     * catches the previous task still unwinding, and two uplink tasks would
+     * interleave 20 ms frames on the same socket. */
+    if (s_tx_task) return;
     s_tx_want = true;
-    s_drain_req = true;             /* drop the pre-key backlog on the way in */
-    rb_flush();
+    rb_flush();                     /* drop the pre-key backlog */
     mrrc_audio_mute(true);
-    xTaskCreatePinnedToCore(tx_task, "tx", 6144, NULL, 8, NULL, 1);
+    /* 8 KB: send_bin is called from here and the WebSocket client can allocate
+     * inside it. */
+    if (xTaskCreatePinnedToCore(tx_task, "tx", 8192, NULL, 8, (TaskHandle_t *)&s_tx_task, 1) != pdPASS) {
+        s_tx_task = NULL;
+        s_tx_want = false;
+        mrrc_audio_mute(false);
+        ESP_LOGE(TAG, "no memory for the uplink task");
+    }
 }
 
 void mrrc_audio_tx_stop(void)

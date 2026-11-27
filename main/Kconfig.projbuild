@@ -12,6 +12,14 @@ menu "MRRC link"
     config MRRC_SERVER_PORT
         int "MRRC server port (wss)"
         default 8888
+    config MRRC_PTT_SELFTEST
+        bool "Key the transmitter once, 25 s after boot (bench test)"
+        default n
+        help
+            Sends ptt:true, streams 3 s of microphone audio and unkeys.  Only for
+            verifying the transmit path on the bench -- never leave this on for a
+            radio that is on air.
+
     config MRRC_SERVER_PASSWORD
         string "MRRC server password"
         default ""
