@@ -26,4 +26,3 @@ CONFIG_ESP_CONSOLE_SECONDARY_NONE=y
 CONFIG_LOG_DEFAULT_LEVEL_INFO=y
 
 # ---- I2C: shared bus, 400 kHz -----------------------------------------
-CONFIG_I2C_MASTER_ISR_IN_IRAM=n

@@ -26,18 +26,21 @@
 
 static const char *TAG = "audio";
 
-#define RATE        48000
-#define MIC_DECIM   3              /* 48 kHz -> 16 kHz */
-#define CHUNK       960            /* 20 ms @ 48 kHz */
+/* 16 kHz, not 48: the ES7210/ES8311 pair shares MCLK/BCLK/WS, and Waveshare's
+ * own examples run the whole bus at 16 kHz with the microphone in 2-channel
+ * mode (CODEC_DEFAULT_SAMPLE_RATE / _CHANNEL).  Running 48 kHz made the ADC
+ * return silence — the codec was configured for a rate the shared clock was
+ * not delivering. */
+#define RATE        16000
+#define MIC_CH      2              /* ES7210 always presents 2 channels */
+#define CHUNK       320            /* 20 ms @ 16 kHz */
 
 static i2s_chan_handle_t        s_tx, s_rx;
 static const audio_codec_data_if_t *s_data_if;
 static esp_codec_dev_handle_t   s_spk, s_mic;
 
-static int16_t s_mic48[CHUNK];
-static int      s_dec_phase;
-static int32_t  s_dec_acc;
-static int      s_dec_n;
+static int16_t s_mic_raw[CHUNK * MIC_CH];
+int s_peak_l, s_peak_r;            /* per-channel peaks, for the log */
 
 void board_audio_pa(bool on)
 {
@@ -131,7 +134,15 @@ esp_err_t board_audio_init(i2c_master_bus_handle_t bus)
     i2c_cfg.addr = ES7210_CODEC_DEFAULT_ADDR;
     const audio_codec_ctrl_if_t *ctrl_in = audio_codec_new_i2c_ctrl(&i2c_cfg);
     if (ctrl_in) {
-        es7210_codec_cfg_t es7210_cfg = { .ctrl_if = ctrl_in };
+        /* ES7210 has four analog inputs; mic_selected must say which ones are
+         * wired.  The board brings out MIC1/MIC2 (the same pair the Waveshare
+         * examples capture as L/R) — leaving it 0 selects none and the ADC
+         * happily streams silence, which is exactly what we measured. */
+        es7210_codec_cfg_t es7210_cfg = {
+            .ctrl_if     = ctrl_in,
+            .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 |
+                            ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
+        };
         const audio_codec_if_t *es7210 = es7210_codec_new(&es7210_cfg);
         if (es7210) {
             esp_codec_dev_cfg_t in_cfg = {
@@ -153,46 +164,51 @@ esp_err_t board_audio_init(i2c_master_bus_handle_t bus)
     }
     if (s_mic) {
         esp_codec_dev_sample_info_t fs = {
-            .bits_per_sample = 16, .channel = 1, .sample_rate = RATE,
+            .bits_per_sample = 16, .channel = MIC_CH, .sample_rate = RATE,
         };
+        /* Gain before open: the ES7210 latches its PGA when the stream starts
+         * (Waveshare's helper closes -> set gain -> opens for this reason). */
+        esp_codec_dev_set_in_gain(s_mic, 24.0f);
         esp_codec_dev_open(s_mic, &fs);
-        esp_codec_dev_set_in_gain(s_mic, 30.0f);
     }
     board_audio_pa(true);
 
-    ESP_LOGI(TAG, "ES8311 out=%p ES7210 in=%p @ %d Hz (mic decimated %d:1)",
-             s_spk, s_mic, RATE, MIC_DECIM);
+    ESP_LOGI(TAG, "ES8311 out=%p ES7210 in=%p @ %d Hz (mic %d ch, left only)",
+             s_spk, s_mic, RATE, MIC_CH);
     return ESP_OK;
 }
 
-size_t board_spk_write(const int16_t *pcm48k, size_t samples)
+size_t board_spk_write(const int16_t *pcm, size_t samples)
 {
-    if (!s_spk || !pcm48k) return 0;
-    int ok = esp_codec_dev_write(s_spk, (void *)pcm48k, (int)(samples * sizeof(int16_t)));
+    if (!s_spk || !pcm) return 0;
+    int ok = esp_codec_dev_write(s_spk, (void *)pcm, (int)(samples * sizeof(int16_t)));
     return ok == ESP_CODEC_DEV_OK ? samples : 0;
 }
 
-size_t board_mic_read(int16_t *pcm16k, size_t samples)
+size_t board_mic_read(int16_t *pcm, size_t samples)
 {
-    if (!s_mic || !pcm16k || !samples) return 0;
-    size_t out = 0;
-    while (out < samples) {
-        size_t got = 0;
-        if (i2s_channel_read(s_rx, s_mic48, sizeof s_mic48, &got, 1000) != ESP_OK) break;
-        size_t n = got / sizeof(int16_t);
-        for (size_t i = 0; i < n; i++) {
-            /* box-average decimation 48k -> 16k: cheap, and the codec's own
-             * low-pass already band-limits below 8 kHz */
-            s_dec_acc += s_mic48[i];
-            if (++s_dec_n == MIC_DECIM) {
-                int16_t v = (int16_t)(s_dec_acc / MIC_DECIM);
-                s_dec_acc = 0;
-                s_dec_n = 0;
-                if (out < samples) pcm16k[out++] = v;
-            }
-        }
-        (void)s_dec_phase;
-        if (out >= samples) break;
+    if (!s_mic || !pcm || !samples) return 0;
+    if (samples > CHUNK) samples = CHUNK;
+
+    /* esp_codec_dev_read keeps the codec's own framing: 2 interleaved channels.
+     * Taking the left channel is what the Waveshare spectrum example does. */
+    int want = (int)(samples * MIC_CH * sizeof(int16_t));
+    if (esp_codec_dev_read(s_mic, s_mic_raw, want) != ESP_CODEC_DEV_OK) return 0;
+
+    /* Which channel carries the microphone is not documented; fold both into
+     * one mono stream and report each channel's peak so the answer shows up in
+     * the log instead of being guessed. */
+    int pl = 0, pr = 0;
+    for (size_t i = 0; i < samples; i++) {
+        int l = s_mic_raw[i * MIC_CH];
+        int r = s_mic_raw[i * MIC_CH + 1];
+        int al = l < 0 ? -l : l;
+        int ar = r < 0 ? -r : r;
+        if (al > pl) pl = al;
+        if (ar > pr) pr = ar;
+        pcm[i] = (int16_t)((al >= ar) ? l : r);
     }
-    return out;
+    s_peak_l = pl;
+    s_peak_r = pr;
+    return samples;
 }

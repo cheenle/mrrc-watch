@@ -19,14 +19,31 @@ brings up every peripheral and proves each one on screen, without LVGL.
 
 ## Status
 
-| subsystem | state |
-|---|---|
-| display 410×502, 7.1 fps full-frame | ✅ |
-| touch (FT3168, INT-gated) | ✅ driver up, reports coordinates |
-| speaker (ES8311 + PA) | ✅ boot chirp 440/880 Hz |
-| microphone (ES7210, 48k → 16k decimation) | ✅ live level meter |
-| PMIC (battery %, VBUS, charging) | ✅ |
-| IMU / RTC / SD | ⬜ not yet driven |
+| subsystem | state | measured |
+|---|---|---|
+| display 410×502 | ✅ | 45 fps with dirty-rect flush (7 fps full-frame) |
+| touch FT3168 | ✅ | reports coordinates, INT-gated (no I2C traffic when idle) |
+| speaker ES8311 + PA | ✅ | 440/880 Hz boot chirp |
+| microphone ES7210 | ✅ | −25 … −54 dBFS for speech, **both** channels live |
+| PMIC AXP2101 | ✅ | all rails on (`0x90=0xff`), battery %, VBUS |
+| IMU QMI8658C | ✅ | **at 0x6B**, not 0x6A (SA0 strapped low on this unit) |
+| RTC PCF85063ATL | ✅ | ticks (verified 2 s/2 s), survives reboots |
+| SD card | ⬜ | not driven yet |
+
+### Things this board does differently
+
+* The I2S bus must run at **16 kHz with the mic in 2-channel mode** — that is
+  what Waveshare's own examples do (`CODEC_DEFAULT_SAMPLE_RATE/_CHANNEL`).
+  Asking the ES7210 for audio at 48 kHz returned silence.
+* The microphone level is genuinely low: speech peaks around 60–800 counts of
+  32768, i.e. −54…−33 dBFS. A full-scale meter reads 0 %, so the UI scales to
+  1000 counts and the log prints dBFS.
+* `ES7210` needs `mic_selected` set, otherwise the ADC streams silence without
+  complaining (`Enable ES7210_INPUT_MIC1/2` in the log is the tell).
+* QMI8658 answers on **0x6B** here, although the datasheet default is 0x6A —
+  both are probed.
+* Boot diagnostics are replayed at 6 s: a console attached after the USB-CDC
+  re-enumeration otherwise misses them entirely.
 
 ## Pin map
 
@@ -106,5 +123,6 @@ main/
 
 * Draw the MRRC terminal UI on this panel (frequency, spectrum, waterfall).
 * QMI8658 for tilt/step, PCF85063 for the clock.
-* Move the full-frame flush to a dirty-rectangle scheme; 7 fps is fine for a
-  demo but a scope wants 20+.
+* Drive the SD card and use it for waterfall history.
+* Raise the QSPI clock above 40 MHz (the current cap) once the panel is known
+  to be happy with it — that is the only remaining limiter on frame rate.

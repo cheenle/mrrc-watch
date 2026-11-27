@@ -32,12 +32,32 @@ size_t    board_spk_write(const int16_t *pcm48k, size_t samples);
 /* 16 kHz mono capture (the codec runs at 48 kHz; this decimates 3:1). */
 size_t    board_mic_read(int16_t *pcm16k, size_t samples);
 void      board_audio_pa(bool on);
+extern int s_peak_l, s_peak_r;     /* last per-channel mic peaks */
 
 /* ── power / PMIC (AXP2101) ───────────────────────────────────────── */
 esp_err_t board_power_init(i2c_master_bus_handle_t bus);
 int       board_power_battery_pct(void);   /* -1 = unknown */
 bool      board_power_charging(void);
 bool      board_power_vbus(void);
+void      board_power_dump(void);
+
+/* ── IMU (QMI8658C, 0x6A) ─────────────────────────────────────────── */
+typedef struct {
+    int32_t ax, ay, az;      /* milli-g */
+} board_imu_t;
+
+esp_err_t board_imu_init(i2c_master_bus_handle_t bus);
+esp_err_t board_imu_read(board_imu_t *out);
+
+/* ── RTC (PCF85063ATL, 0x51) ──────────────────────────────────────── */
+typedef struct {
+    uint16_t year;           /* full year, e.g. 2026 */
+    uint8_t  month, day, hour, min, sec;
+} board_rtc_t;
+
+esp_err_t board_rtc_init(i2c_master_bus_handle_t bus);
+esp_err_t board_rtc_get(board_rtc_t *t);
+esp_err_t board_rtc_set(const board_rtc_t *t);
 
 /* ── misc ─────────────────────────────────────────────────────────── */
 void *board_psram_alloc(size_t bytes);

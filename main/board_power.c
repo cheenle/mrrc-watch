@@ -27,6 +27,18 @@ static esp_err_t rd(uint8_t reg, uint8_t *buf, size_t n)
     return i2c_master_transmit_receive(s_dev, &reg, 1, buf, n, 100);
 }
 
+void board_power_dump(void)
+{
+    if (!s_dev) return;
+    uint8_t ldo[1] = { 0 }, v[8] = { 0 };
+    rd(0x90, ldo, 1);
+    rd(0x92, v, sizeof v);
+    ESP_LOGI(TAG, "LDO enable 0x90=0x%02x  [ALDO1..4=0x92..0x95 BLDO1..2=0x96..0x97 "
+             "CPUSLDO=0x98 DLDO1=0x99]", ldo[0]);
+    ESP_LOGI(TAG, "rail volts: %u %u %u %u | %u %u | %u %u (x100 mV)",
+             v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7]);
+}
+
 esp_err_t board_power_init(i2c_master_bus_handle_t bus)
 {
     if (!bus) return ESP_ERR_INVALID_ARG;
@@ -43,6 +55,8 @@ esp_err_t board_power_init(i2c_master_bus_handle_t bus)
     uint8_t id = 0;
     rd(0x03, &id, 1);                      /* chip ID: 0x4A on AXP2101 */
     ESP_LOGI(TAG, "AXP2101 chip id 0x%02x (expect 0x4a)", id);
+
+    board_power_dump();
     return ESP_OK;
 }
 

@@ -5,6 +5,8 @@ idf_component_register(
         "board_touch.c"
         "board_audio.c"
         "board_power.c"
+        "board_imu.c"
+        "board_rtc.c"
         "ui.c"
         "ui_font.c"
         "ui_fonts.c"
