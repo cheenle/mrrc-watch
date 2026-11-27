@@ -1,0 +1,218 @@
+/*
+ * Audio — 16 kHz Int16 PCM both ways, ES8311 out / ES7210 in.
+ *
+ * The framing is the terminal protocol from the MRRC-Passport source
+ * (main/mrrc_audio.c / mrrc_tx.c):
+ *
+ *   downlink  [0x00][codec tag][payload]   tag 0x02 = 16 kHz Int16 PCM
+ *                                          (the channel byte is stripped by
+ *                                          mrrc_net before we see it)
+ *   uplink    [0x01][0x02][pcm 320 samples]  = 642 B per 20 ms
+ *
+ * Why tag 0x02 and not 0x00: 0x00 means *48 kHz* PCM on the server, and playing
+ * 48 kHz through a 16 kHz codec bus runs at 3x speed.  We declare
+ * {"type":"audioCaps","profile":"pcm16"} on connect so both directions are
+ * 16 kHz and the server resamples for the radio.
+ *
+ * Transmission is half duplex: the radio is not receiving while it transmits, so
+ * downlink audio is dropped (not queued) while keyed and any backlog is flushed
+ * when the key goes down.
+ */
+#include "board.h"
+#include "mrrc_audio.h"
+#include "mrrc_net.h"
+
+#include <string.h>
+
+#include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+
+static const char *TAG = "aud";
+
+#define RATE        16000
+#define FRAME       320                 /* 20 ms */
+#define RB_BYTES    (48 * 1024)         /* 1.5 s of 16 kHz mono */
+
+static uint8_t          *s_rb;
+static volatile size_t   s_r, s_w, s_used;
+static SemaphoreHandle_t s_mtx;
+static volatile bool     s_muted;
+static volatile bool     s_tx_want;
+static int64_t           s_last_feed_us;
+static volatile bool     s_drain_req;
+
+static uint32_t s_play_frames, s_tx_frames, s_drop_tx, s_underruns;
+
+/* ── ring buffer ─────────────────────────────────────────────────── */
+static size_t rb_free(void) { return RB_BYTES - s_used; }
+
+static void rb_put(const uint8_t *p, size_t n)
+{
+    if (!s_mtx || xSemaphoreTake(s_mtx, pdMS_TO_TICKS(5)) != pdTRUE) return;
+    if (n > rb_free()) {
+        /* Keep the newest audio: drop from the front rather than refuse the
+         * frame, otherwise a single burst is followed by permanent lag. */
+        size_t over = n - rb_free();
+        if (over > s_used) over = s_used;
+        s_r = (s_r + over) % RB_BYTES;
+        s_used -= over;
+    }
+    for (size_t i = 0; i < n; i++) {
+        s_rb[s_w] = p[i];
+        s_w = (s_w + 1) % RB_BYTES;
+    }
+    s_used += n;
+    xSemaphoreGive(s_mtx);
+}
+
+static size_t rb_get(uint8_t *dst, size_t n)
+{
+    if (!s_mtx || xSemaphoreTake(s_mtx, pdMS_TO_TICKS(5)) != pdTRUE) return 0;
+    if (n > s_used) n = s_used;
+    for (size_t i = 0; i < n; i++) {
+        dst[i] = s_rb[s_r];
+        s_r = (s_r + 1) % RB_BYTES;
+    }
+    s_used -= n;
+    xSemaphoreGive(s_mtx);
+    return n;
+}
+
+static void rb_flush(void)
+{
+    if (!s_mtx || xSemaphoreTake(s_mtx, pdMS_TO_TICKS(20)) != pdTRUE) return;
+    s_r = s_w = s_used = 0;
+    xSemaphoreGive(s_mtx);
+}
+
+/* ── downlink ────────────────────────────────────────────────────── */
+void mrrc_audio_feed(const uint8_t *data, size_t len)
+{
+    if (!data || len < 3) return;
+
+    const int64_t now = esp_timer_get_time();
+    if (s_last_feed_us && now - s_last_feed_us > 1000000) {
+        /* The stream was dead for a second: what is queued is history. */
+        rb_flush();
+    }
+    s_last_feed_us = now;
+
+    if (s_muted) {                 /* keyed: nothing here is current */
+        s_drop_tx++;
+        return;
+    }
+    if (data[0] == 0x02 || data[0] == 0x00) {
+        rb_put(data + 1, len - 1);
+    }
+}
+
+void mrrc_audio_mute(bool on)
+{
+    s_muted = on;
+    if (on) rb_flush();
+}
+
+/* ── playback task ───────────────────────────────────────────────── */
+static void play_task(void *arg)
+{
+    static int16_t pcm[FRAME];
+    while (1) {
+        if (s_muted || s_used < FRAME * 2) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        size_t got = rb_get((uint8_t *)pcm, sizeof pcm);
+        if (got < sizeof pcm) {
+            s_underruns++;
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        /* board_spk_write blocks until the I2S DMA has room, which is what
+         * paces this loop at exactly 16 kHz. */
+        board_spk_write(pcm, FRAME);
+        s_play_frames++;
+    }
+}
+
+/* ── uplink ──────────────────────────────────────────────────────── */
+#define AUDIO_CHAN_TX 0x01
+#define AUDIO_TAG_16K 0x02
+
+static void tx_task(void *arg)
+{
+    /* [0] channel, [1] codec tag, [2..] samples — one buffer, as the Passport
+     * builds it (allocating per frame is what starved the C3). */
+    static int16_t buf[2 + FRAME / 2];      /* 2 int16 slots = 4 header bytes */
+    uint8_t *b = (uint8_t *)buf;
+    int16_t *pcm = (int16_t *)(b + 2);
+    b[0] = AUDIO_CHAN_TX;
+    b[1] = AUDIO_TAG_16K;
+
+    int64_t last_hb = 0;
+    const int64_t started = esp_timer_get_time();
+    const size_t bytes = 2 + FRAME * sizeof(int16_t);
+
+    while (s_tx_want) {
+        const int64_t now = esp_timer_get_time();
+        if (now - last_hb > 1500000) {       /* server force-RX after 5 s */
+            last_hb = now;
+            mrrc_net_send_txhb();
+        }
+        if (now - started > 180000000LL) {
+            ESP_LOGW(TAG, "TX timeout (180 s)");
+            break;
+        }
+        if (board_mic_read(pcm, FRAME) != FRAME) {
+            vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        if (mrrc_net_send_bin(buf, bytes)) s_tx_frames++;
+        else vTaskDelay(pdMS_TO_TICKS(20));
+    }
+    s_tx_want = false;
+    vTaskDelete(NULL);
+}
+
+void mrrc_audio_tx_start(void)
+{
+    if (s_tx_want) return;
+    s_tx_want = true;
+    s_drain_req = true;             /* drop the pre-key backlog on the way in */
+    rb_flush();
+    mrrc_audio_mute(true);
+    xTaskCreatePinnedToCore(tx_task, "tx", 6144, NULL, 8, NULL, 1);
+}
+
+void mrrc_audio_tx_stop(void)
+{
+    s_tx_want = false;
+    mrrc_audio_mute(false);
+}
+
+bool mrrc_audio_tx_active(void) { return s_tx_want; }
+
+void mrrc_audio_stats(uint32_t *play, uint32_t *tx, uint32_t *underrun,
+                      uint32_t *dropped, size_t *queued)
+{
+    if (play) *play = s_play_frames;
+    if (tx) *tx = s_tx_frames;
+    if (underrun) *underrun = s_underruns;
+    if (dropped) *dropped = s_drop_tx;
+    if (queued) *queued = s_used;
+}
+
+void mrrc_audio_start(void)
+{
+    s_mtx = xSemaphoreCreateMutex();
+    s_rb = board_psram_alloc(RB_BYTES);
+    if (!s_mtx || !s_rb) {
+        ESP_LOGE(TAG, "no ring buffer");
+        return;
+    }
+    (void)s_drain_req;
+    xTaskCreatePinnedToCore(play_task, "play", 6144, NULL, 7, NULL, 1);
+    ESP_LOGI(TAG, "audio up: 16 kHz PCM both ways, ring %d KB", RB_BYTES / 1024);
+}

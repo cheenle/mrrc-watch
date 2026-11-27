@@ -11,6 +11,8 @@
  */
 #include "board.h"
 #include "board_pins.h"
+#include "mrrc_audio.h"
+#include "board_input.h"
 #include "mrrc_net.h"
 #include "ui.h"
 
@@ -91,6 +93,8 @@ void app_main(void)
     ESP_LOGI(TAG, "touch=%s imu=%d rtc=%d", tperr == ESP_OK ? "ok" : "missing",
              imu_ok, rtc_ok);
 
+    board_input_init();
+    mrrc_audio_start();
     /* Wi-Fi + the single /WSterminal socket (protocol from the Passport). */
     mrrc_net_start();
 
@@ -106,6 +110,8 @@ void app_main(void)
 
     int64_t t_start = esp_timer_get_time() / 1000;
     int64_t t_tx_start = t_start;
+    bool ptt_on = false;
+    bool vol_mode = false;
     int64_t t_last_log = t_start;
     int64_t t_last_info = 0;
     uint32_t frames = 0;
@@ -189,9 +195,44 @@ void app_main(void)
         st.span_hz = k_span_hz[radio.scope_span >= 0 && radio.scope_span <= 9
                                ? radio.scope_span : 6];
         st.volume_pct = 80;
+        st.ui_mode_vol = vol_mode;
         st.step_hz = 1000;
         st.tx_secs = radio.tx_status ? (int)((now - t_tx_start) / 1000) : 0;
         frames++;
+
+        /* ── keys: BOOT long = PTT, PWR click = FREQ/VOL ─────────── */
+        input_event_t ev;
+        while ((ev = board_input_get_event()) != INPUT_NONE) {
+            switch (ev) {
+            case INPUT_BOOT_LONG:
+                if (!ptt_on && st.link_up) {
+                    mrrc_net_set_ptt(true);
+                    mrrc_audio_tx_start();
+                    ptt_on = true;
+                    t_tx_start = now;
+                }
+                break;
+            case INPUT_BOOT_RELEASE:
+                if (ptt_on) {
+                    mrrc_audio_tx_stop();
+                    mrrc_net_set_ptt(false);
+                    ptt_on = false;
+                }
+                break;
+            case INPUT_PWR_CLICK:
+                vol_mode = !vol_mode;
+                break;
+            default:
+                break;
+            }
+        }
+        if (ptt_on && now - t_tx_start > 180000) {     /* failsafe */
+            ESP_LOGW(TAG, "PTT failsafe");
+            mrrc_audio_tx_stop();
+            mrrc_net_set_ptt(false);
+            ptt_on = false;
+        }
+        st.tx_status = ptt_on ? 1 : radio.tx_status;
 
         int dx, dy, dw, dh;
         if (ui_render(&st, &dx, &dy, &dw, &dh)) {
@@ -200,11 +241,17 @@ void app_main(void)
 
         if (now - t_last_log > 5000) {
             t_last_log = now;
+            uint32_t play_n, tx_n, under_n, drop_n;
+            size_t queued;
+            mrrc_audio_stats(&play_n, &tx_n, &under_n, &drop_n, &queued);
             uint32_t spec_ok, spec_short, spec_len;
             mrrc_net_ws_stats(&spec_ok, &spec_short, &spec_len);
-            ESP_LOGI(TAG, "link=%d rssi=%d rx_audio=%u spec=%lu/%u(len %u) freq=%ld(%u chg) %s S%d "
+            ESP_LOGI(TAG, "play=%u tx=%u under=%u q=%u | link=%d rssi=%d rx_audio=%u "
+                     "spec=%lu/%u(len %u) freq=%ld(%u chg) %s S%d "
                      "span=%ldk bat=%d%% chg=%d mic=%d (%.0f dBFS) imu=%d %+d,%+d,%+d mg "
                      "rtc=%02u:%02u touch %d/%d fps=%.1f heap=%u",
+                     (unsigned)play_n, (unsigned)tx_n, (unsigned)under_n,
+                     (unsigned)queued,
                      st.link_up, st.rssi, (unsigned)mrrc_net_audio_frames(),
                      (unsigned long)st.spec_seq, (unsigned)spec_ok, (unsigned)spec_len,
                      (long)st.freq_hz, (unsigned)freq_changes, st.mode_name,

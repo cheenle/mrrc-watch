@@ -35,3 +35,9 @@ uint32_t mrrc_net_audio_frames(void);
 /* Spectrum delivery counters: frames accepted, frames rejected as too short,
  * and the byte length of the last one (852 = [chan][version][850]). */
 void mrrc_net_ws_stats(uint32_t *spec_ok, uint32_t *spec_short, uint32_t *last_len);
+
+/* Binary frame on the same socket (uplink audio), and the TX control pair. */
+bool mrrc_net_send_bin(const void *data, size_t len);
+void mrrc_net_send_txhb(void);
+void mrrc_net_set_ptt(bool on);
+bool mrrc_net_tx_busy(void);

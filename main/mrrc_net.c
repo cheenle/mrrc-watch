@@ -21,6 +21,7 @@
  * frames are counted and dropped.
  */
 #include "board.h"
+#include "mrrc_audio.h"
 #include "mrrc_cfg.h"
 #include "mrrc_net.h"
 #include "ui.h"
@@ -66,6 +67,7 @@ static volatile uint32_t g_spec_seq;
 static volatile uint32_t g_state_seq;
 static uint32_t s_rx_audio_frames;
 static uint32_t s_spec_frames, s_spec_short, s_last_spec_len;
+static volatile bool s_tx_busy;        /* half duplex: radio is not receiving */
 
 void mrrc_state_lock(void)   { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
 void mrrc_state_unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
@@ -199,6 +201,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                  * byte to the same frame /WSspectrum sends). */
                 size_t n = (size_t)ev->data_len - 2;
                 s_last_spec_len = (uint32_t)ev->data_len;
+                if (s_tx_busy) break;   /* stale before it is drawn */
                 if (n >= MRRC_BINS) {
                     s_spec_frames++;
                     mrrc_state_lock();
@@ -209,7 +212,10 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                     s_spec_short++;
                 }
             } else if (p[0] == 0x00) {
-                s_rx_audio_frames++;      /* audio is the next stage */
+                /* Skip the channel byte: mrrc_audio_feed works from the codec
+                 * tag onward. */
+                s_rx_audio_frames++;
+                mrrc_audio_feed(p + 1, (size_t)ev->data_len - 1);
             }
             break;
         }
@@ -416,3 +422,32 @@ void mrrc_net_ws_stats(uint32_t *spec_ok, uint32_t *spec_short, uint32_t *last_l
     if (spec_short) *spec_short = s_spec_short;
     if (last_len) *last_len = s_last_spec_len;
 }
+
+/* ── transmit path ──────────────────────────────────────────────── */
+bool mrrc_net_send_bin(const void *data, size_t len)
+{
+    if (!s_ws || !s_up) return false;
+    return esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len,
+                                         pdMS_TO_TICKS(400)) >= 0;
+}
+
+void mrrc_net_send_txhb(void)
+{
+    if (!s_ws || !s_up) return;
+    static const char k[] = "{\"type\":\"txhb\"}";
+    esp_websocket_client_send_text(s_ws, k, (int)strlen(k), pdMS_TO_TICKS(400));
+}
+
+void mrrc_net_set_ptt(bool on)
+{
+    if (!s_ws || !s_up) return;
+    char b[64];
+    snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"ptt\",\"value\":%s}",
+             on ? "true" : "false");
+    esp_websocket_client_send_text(s_ws, b, (int)strlen(b), pdMS_TO_TICKS(400));
+    s_tx_busy = on;
+    ESP_LOGI(TAG, "PTT %s", on ? "ON" : "OFF");
+    if (on) mrrc_net_send_txhb();     /* capability declaration */
+}
+
+bool mrrc_net_tx_busy(void) { return s_tx_busy; }
