@@ -38,6 +38,7 @@ static const char *TAG = "audio";
 static i2s_chan_handle_t        s_tx, s_rx;
 static const audio_codec_data_if_t *s_data_if;
 static esp_codec_dev_handle_t   s_spk, s_mic;
+static int                      s_vol_pct = 60;
 
 static int16_t s_mic_raw[CHUNK * MIC_CH];
 int s_peak_l, s_peak_r;            /* per-channel peaks, for the log */
@@ -160,7 +161,7 @@ esp_err_t board_audio_init(i2c_master_bus_handle_t bus)
             .bits_per_sample = 16, .channel = 1, .sample_rate = RATE,
         };
         esp_codec_dev_open(s_spk, &fs);
-        esp_codec_dev_set_out_vol(s_spk, 60);
+        esp_codec_dev_set_out_vol(s_spk, s_vol_pct);
     }
     if (s_mic) {
         esp_codec_dev_sample_info_t fs = {
@@ -212,3 +213,16 @@ size_t board_mic_read(int16_t *pcm, size_t samples)
     s_peak_r = pr;
     return samples;
 }
+
+/* Local speaker volume.  This is the device's own amplifier, not the radio's AF
+ * gain: a swipe on a handheld should be audible immediately, and the AF gain is
+ * a server-side setting the operator tunes from the radio or the web UI. */
+void board_audio_set_volume(int pct)
+{
+    if (pct < 0) pct = 0;
+    if (pct > 100) pct = 100;
+    s_vol_pct = pct;
+    if (s_spk) esp_codec_dev_set_out_vol(s_spk, pct);
+}
+
+int board_audio_volume(void) { return s_vol_pct; }

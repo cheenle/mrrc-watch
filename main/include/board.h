@@ -32,6 +32,8 @@ size_t    board_spk_write(const int16_t *pcm48k, size_t samples);
 /* 16 kHz mono capture (the codec runs at 48 kHz; this decimates 3:1). */
 size_t    board_mic_read(int16_t *pcm16k, size_t samples);
 void      board_audio_pa(bool on);
+void      board_audio_set_volume(int pct);
+int       board_audio_volume(void);
 extern int s_peak_l, s_peak_r;     /* last per-channel mic peaks */
 
 /* ── power / PMIC (AXP2101) ───────────────────────────────────────── */

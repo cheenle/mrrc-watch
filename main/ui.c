@@ -242,6 +242,105 @@ static void dirty_add(dirty_t *d, int x, int y, int w, int h)
     if (y + h > d->y1) d->y1 = y + h;
 }
 
+/* ── touch targets ──────────────────────────────────────────────────
+ * This is a 410 px watch panel and the corner radius eats 111 px of each
+ * corner, so every interactive box is deliberately large: 44 px is the
+ * smallest edge here, which is about the pad of a fingertip on glass. */
+#define MENU_X      30
+#define MENU_W      (W - 2 * MENU_X)
+#define MENU_TOP    96
+#define MENU_ROW_H  60
+#define MENU_GAP    4
+#define MENU_ROWS   5
+
+static const char *k_modes[MENU_ROWS] = { "LSB", "USB", "CW-U", "AM", "FM" };
+
+static bool s_menu_open;
+static int  s_menu_sel;
+static int  s_vol_show;          /* >0 = draw the volume bar */
+static int  s_vol_pct;
+
+void ui_mode_menu(bool open)
+{
+    s_menu_open = open;
+    if (open) s_menu_sel = -1;
+}
+
+bool ui_mode_menu_open(void) { return s_menu_open; }
+
+const char *ui_mode_name(int idx)
+{
+    return (idx >= 0 && idx < MENU_ROWS) ? k_modes[idx] : NULL;
+}
+
+void ui_volume_badge(int pct)
+{
+    s_vol_pct = pct;
+    s_vol_show = 1;
+}
+
+void ui_volume_hide(void) { s_vol_show = 0; }
+
+/* Row geometry is shared by the drawing and the hit test, so a tap can never be
+ * off by the padding. */
+static void menu_row_rect(int i, int *y, int *h)
+{
+    *y = MENU_TOP + i * (MENU_ROW_H + MENU_GAP);
+    *h = MENU_ROW_H;
+}
+
+int ui_mode_menu_hit(int x, int y)
+{
+    if (!s_menu_open) return -1;
+    if (x < MENU_X || x >= MENU_X + MENU_W) return -1;
+    for (int i = 0; i < MENU_ROWS; i++) {
+        int ry, rh;
+        menu_row_rect(i, &ry, &rh);
+        if (y >= ry && y < ry + rh) return i;
+    }
+    return -1;
+}
+
+bool ui_badge_hit(int x, int y)
+{
+    /* badge sits at MX, y 30..58; the tap box is padded to 44 px tall */
+    return x >= MX - 8 && x < MX + 110 && y >= Y_HDR + 2 && y < Y_HDR + 46;
+}
+
+bool ui_chip_mode_hit(int x, int y)
+{
+    return x >= 0 && x < 150 && y >= Y_CHIPS - 6 && y < H;
+}
+
+static void draw_mode_menu(void)
+{
+    fill(0, MENU_TOP - 34, W, H - (MENU_TOP - 34), 0x0000);
+    txt(&font_small, MENU_X, MENU_TOP - 26, "MODE  (tap to select)", C_DIM);
+
+    for (int i = 0; i < MENU_ROWS; i++) {
+        int y, h;
+        menu_row_rect(i, &y, &h);
+        fill(MENU_X, y, MENU_W, h, C_FIELD);
+        txt(&font_ui, MENU_X + 22, y + 18, k_modes[i], C_TEXT);
+    }
+}
+
+static void draw_vol_bar(void)
+{
+    /* bar above the chips bar, so it does not cover the trace */
+    int y = Y_CHIPS - 44;
+    fill(MENU_X, y, MENU_W, 30, C_FIELD_D);
+    int w = (MENU_W - 8) * s_vol_pct / 100;
+    if (w > 0) fill(MENU_X + 4, y + 4, w, 22, C_ACCENT);
+    char b[16];
+    snprintf(b, sizeof b, "VOL %d", s_vol_pct);
+    txt(&font_small, MENU_X + 8, y + 7, b, C_TEXT);
+}
+
+/* overlays are defined after ui_render(), which draws them */
+static void draw_mode_menu(void);
+static void draw_vol_bar(void);
+
 /* ── chrome bar ─────────────────────────────────────────────────── */
 static void draw_rssi(int x, int y, int rssi)
 {
@@ -459,6 +558,10 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
     if (!s_fb) return false;
 
     bool all = !s_have_prev;
+    static bool menu_was, vol_was;
+    if (menu_was != s_menu_open || vol_was != (s_vol_show != 0)) all = true;
+    menu_was = s_menu_open;
+    vol_was = (s_vol_show != 0);
     bool spec = all || st->spec_seq != s_prev.spec_seq;
 
     dirty_t d = { .on = false };
@@ -497,6 +600,14 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
         draw_chips(st, &d);
     }
 
+    if (s_menu_open) {
+        draw_mode_menu();
+        dirty_add(&d, 0, MENU_TOP - 34, W, H - (MENU_TOP - 34));
+    }
+    if (s_vol_show) {
+        draw_vol_bar();
+        dirty_add(&d, MENU_X, Y_CHIPS - 44, MENU_W, 30);
+    }
     if (spec) mask_corners();       /* keeps the draw off the bezel curve */
 
     s_prev = *st;

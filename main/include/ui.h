@@ -50,6 +50,18 @@ void ui_toast(const char *msg);
 /* True when a panel point is inside the scope + waterfall block, i.e. the area
  * a horizontal drag tunes from. */
 bool ui_hit_scope(int x, int y);
+
+/* Touch targets.  All of them are sized for a fingertip on a 410 px panel, and
+ * the drawing and the hit tests share one geometry table. */
+void ui_mode_menu(bool open);
+bool ui_mode_menu_open(void);
+int  ui_mode_menu_hit(int x, int y);   /* row index, or -1 */
+bool ui_badge_hit(int x, int y);       /* the mode badge: opens the menu */
+bool ui_chip_mode_hit(int x, int y);   /* FREQ/VOL chip in the bottom bar */
+void ui_volume_badge(int pct);
+void ui_volume_hide(void);
+/* Mode names offered by the menu, also used by the caller to send set/mode. */
+const char *ui_mode_name(int idx);
 bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh);
 
 /* Synthetic FT-710-style spectrum until the Wi-Fi/WebSocket layer is ported:

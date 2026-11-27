@@ -108,6 +108,9 @@ void app_main(void)
     memset(&st, 0, sizeof st);
     st.battery_pct = -1;
 
+    /* Last snapshot from the link layer; also read by the gesture code (span). */
+    static mrrc_state_t radio;
+
     int64_t t_start = esp_timer_get_time() / 1000;
     int64_t t_tx_start = t_start;
     bool ptt_on = false;
@@ -125,10 +128,17 @@ void app_main(void)
      * final message guarantees the VFO ends where the finger left it. */
     #define TUNE_PX_PER_KHZ 4
     #define TUNE_SEND_MS    120
-    bool tuning = false;
-    int16_t tune_x0 = 0;
+    #define LOCK_PX         14       /* movement before the axis is decided */
+    #define LONGPRESS_MS    700
+    /* Gesture state for the scope block.  Axis lock: a finger on glass wanders a
+     * few pixels, so nothing is decided until it has travelled LOCK_PX; after
+     * that the dominant axis owns the gesture and the other one is ignored, so a
+     * tuning drag can never change the volume by accident. */
+    enum { G_IDLE, G_PENDING, G_TUNE, G_VOL } gstate = G_IDLE;
+    int16_t gx0 = 0, gy0 = 0;
     int32_t tune_base = 0, tune_now = 0;
-    int64_t tune_last_send = 0;
+    int64_t g_down_ms = 0, tune_last_send = 0;
+    int vol_base = 60;
     int64_t t_last_log = t_start;
     int64_t t_last_info = 0;
     uint32_t frames = 0;
@@ -147,16 +157,63 @@ void app_main(void)
             const bool down = board_touch_read(&p);
             if (down) touch_hits++;
 
-            if (down && !tuning && ui_hit_scope(p.x, p.y)) {
-                tuning = true;
-                tune_x0 = (int16_t)p.x;
-                tune_base = tune_now = st.freq_hz;
-            } else if (!down && tuning) {
-                tuning = false;
-                mrrc_net_set_freq(tune_now);       /* final value, always sent */
-                ESP_LOGI(TAG, "tune -> %ld Hz", (long)tune_now);
-            } else if (down && tuning) {
-                int32_t khz = (int32_t)(p.x - tune_x0) / TUNE_PX_PER_KHZ;
+            static bool was_down;
+            if (down && !was_down) {
+                ESP_LOGI(TAG, "press %u,%u | badge=%d chip=%d scope=%d menu=%d",
+                         p.x, p.y, ui_badge_hit(p.x, p.y), ui_chip_mode_hit(p.x, p.y),
+                         ui_hit_scope(p.x, p.y), ui_mode_menu_hit(p.x, p.y));
+            }
+            was_down = down;
+
+            if (down && gstate == G_IDLE) {
+                /* Tap targets first: a tap must never start a gesture. */
+                const int row = ui_mode_menu_hit(p.x, p.y);
+                if (ui_mode_menu_open()) {
+                    if (row >= 0) {
+                        ESP_LOGI(TAG, "tap: mode row %d (%s)", row, ui_mode_name(row));
+                        mrrc_net_set_mode(ui_mode_name(row));
+                        ui_mode_menu(false);
+                    } else if (!ui_badge_hit(p.x, p.y)) {
+                        ui_mode_menu(false);        /* tap outside closes */
+                    }
+                } else if (ui_badge_hit(p.x, p.y)) {
+                    ui_mode_menu(true);
+                    ESP_LOGI(TAG, "tap: mode menu at %u,%u", p.x, p.y);
+                } else if (ui_chip_mode_hit(p.x, p.y)) {
+                    vol_mode = !vol_mode;
+                    ESP_LOGI(TAG, "tap: knob mode -> %s", vol_mode ? "VOL" : "FREQ");
+                } else {
+                    ESP_LOGI(TAG, "tap: miss at %u,%u", p.x, p.y);
+                }
+                if (gstate == G_IDLE && ui_hit_scope(p.x, p.y)) {
+                    gstate = G_PENDING;
+                    gx0 = (int16_t)p.x; gy0 = (int16_t)p.y;
+                    g_down_ms = now;
+                    tune_base = tune_now = st.freq_hz;
+                    vol_base = board_audio_volume();
+                }
+            } else if (down && gstate == G_PENDING) {
+                const int dx = p.x - gx0, dy = p.y - gy0;
+                const int adx = dx < 0 ? -dx : dx, ady = dy < 0 ? -dy : dy;
+                if (adx >= LOCK_PX || ady >= LOCK_PX) {
+                    gstate = (adx >= ady) ? G_TUNE : G_VOL;
+                } else if (now - g_down_ms >= LONGPRESS_MS) {
+                    /* Still finger: cycle the span.  The server owns the ladder,
+                     * so send the next index and let the echo redraw the axis. */
+                    static const int k_ladder[] = { 5, 6, 7, 8, 9 };
+                    int cur = radio.scope_span, next = k_ladder[1];
+                    for (size_t i = 0; i < sizeof k_ladder / sizeof k_ladder[0]; i++) {
+                        if (k_ladder[i] == cur) {
+                            next = k_ladder[(i + 1) % (sizeof k_ladder / sizeof k_ladder[0])];
+                            break;
+                        }
+                    }
+                    mrrc_net_set_span(next);
+                    ui_toast("SPAN");
+                    gstate = G_IDLE;
+                }
+            } else if (down && gstate == G_TUNE) {
+                int32_t khz = (int32_t)(p.x - gx0) / TUNE_PX_PER_KHZ;
                 int32_t want = ((tune_base / 1000) + khz) * 1000;   /* whole kHz */
                 if (want < 100000) want = 100000;
                 if (want > 54000000) want = 54000000;
@@ -165,6 +222,22 @@ void app_main(void)
                     tune_last_send = now;
                     mrrc_net_set_freq(tune_now);
                 }
+            } else if (down && gstate == G_VOL) {
+                /* 300 px of travel spans the whole range: on a 410 px panel the
+                 * scope block is ~250 px tall, so this is a reachable drag. */
+                int pct = vol_base - (p.y - gy0) * 100 / 300;
+                if (pct < 0) pct = 0;
+                if (pct > 100) pct = 100;
+                board_audio_set_volume(pct);
+                ui_volume_badge(pct);
+            } else if (!down && gstate != G_IDLE) {
+                if (gstate == G_TUNE) {
+                    mrrc_net_set_freq(tune_now);    /* final value, always sent */
+                    ESP_LOGI(TAG, "tune -> %ld Hz", (long)tune_now);
+                } else if (gstate == G_VOL) {
+                    ESP_LOGI(TAG, "volume -> %d%%", board_audio_volume());
+                }
+                gstate = G_IDLE;
             }
         }
         if (imu_ok) {
@@ -197,7 +270,6 @@ void app_main(void)
         }
 
         /* ── live state from the link ─────────────────────────────── */
-        static mrrc_state_t radio;
         static uint32_t spec_seq_last;
         mrrc_net_snapshot(&radio, st.spec, &st.spec_seq, &st.link_up);
         st.rssi = mrrc_net_rssi();
@@ -211,10 +283,10 @@ void app_main(void)
 
         static int32_t freq_prev;
         static uint32_t freq_changes;
-        st.freq_hz = tuning ? tune_now
+        st.freq_hz = (gstate == G_TUNE) ? tune_now
                             : (radio.freq_hz ? radio.freq_hz : 7079510);
         if (st.freq_hz != freq_prev) { freq_prev = st.freq_hz; freq_changes++; }
-        if (!tuning && tune_now && radio.freq_hz == tune_now) tune_now = 0;
+        if (gstate != G_TUNE && tune_now && radio.freq_hz == tune_now) tune_now = 0;
         st.vfo = radio.vfo ? radio.vfo : 'A';
         snprintf(st.mode_name, sizeof st.mode_name, "%.7s",
                  radio.mode_name[0] ? radio.mode_name : "---");

@@ -52,6 +52,16 @@ static const char *TAG = "net";
 static const mrrc_cfg_t *s_cfg;
 static esp_websocket_client_handle_t s_ws;
 static SemaphoreHandle_t s_lock;      /* guards g_state / g_spec */
+/* Serialises every write to the socket.
+ *
+ * esp_websocket_client's send path is not thread-safe, and this firmware sends
+ * from three tasks: the WebSocket event task (caps on connect), the app task
+ * (tune / PTT / mode / span) and the uplink audio task (a 642-byte frame every
+ * 20 ms plus the txhb).  Without this lock the client's internal state gets
+ * corrupted and the board reboots every ~80 s under interaction — which is
+ * exactly what the server log showed (Terminal client connected/disconnected
+ * on a roughly 75 s cycle). */
+static SemaphoreHandle_t s_send_mtx;
 static char s_token[TOKEN_MAX];
 static char s_auth[TOKEN_MAX + 32];
 static char s_acc[WS_FRAME_MAX];
@@ -180,10 +190,14 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             "{\"type\":\"spectrumCaps\",\"profile\":\"high\"}";
         static const char k_audio[] =
             "{\"type\":\"audioCaps\",\"profile\":\"pcm16\"}";
+        /* s_up is not set yet, so send_text_locked() would refuse: take the
+         * lock directly for the two handshake frames. */
+        if (s_send_mtx) xSemaphoreTake(s_send_mtx, portMAX_DELAY);
         esp_websocket_client_send_text(s_ws, k_caps, (int)strlen(k_caps),
                                        pdMS_TO_TICKS(500));
         esp_websocket_client_send_text(s_ws, k_audio, (int)strlen(k_audio),
                                        pdMS_TO_TICKS(500));
+        if (s_send_mtx) xSemaphoreGive(s_send_mtx);
         break;
 
     case WEBSOCKET_EVENT_DISCONNECTED:
@@ -394,6 +408,7 @@ void mrrc_net_start(void)
 {
     s_cfg = mrrc_cfg_load();
     s_lock = xSemaphoreCreateMutex();
+    s_send_mtx = xSemaphoreCreateMutex();
     memset(&g_state, 0, sizeof g_state);
     g_state.swr = 1.0f;
     g_state.power_w = 0;
@@ -424,18 +439,31 @@ void mrrc_net_ws_stats(uint32_t *spec_ok, uint32_t *spec_short, uint32_t *last_l
 }
 
 /* ── transmit path ──────────────────────────────────────────────── */
+/* Every send goes through these two, and they are the only places that talk to
+ * esp_websocket_client_send_* after the handshake. */
+static bool send_text_locked(const char *txt)
+{
+    if (!s_ws || !s_up || !txt) return false;
+    if (!s_send_mtx) return false;
+    xSemaphoreTake(s_send_mtx, portMAX_DELAY);
+    int r = esp_websocket_client_send_text(s_ws, txt, (int)strlen(txt),
+                                           pdMS_TO_TICKS(400));
+    xSemaphoreGive(s_send_mtx);
+    return r >= 0;
+}
 bool mrrc_net_send_bin(const void *data, size_t len)
 {
-    if (!s_ws || !s_up) return false;
-    return esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len,
-                                         pdMS_TO_TICKS(400)) >= 0;
+    if (!s_ws || !s_up || !data || !s_send_mtx) return false;
+    xSemaphoreTake(s_send_mtx, portMAX_DELAY);
+    int r = esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len,
+                                          pdMS_TO_TICKS(400));
+    xSemaphoreGive(s_send_mtx);
+    return r >= 0;
 }
 
 void mrrc_net_send_txhb(void)
 {
-    if (!s_ws || !s_up) return;
-    static const char k[] = "{\"type\":\"txhb\"}";
-    esp_websocket_client_send_text(s_ws, k, (int)strlen(k), pdMS_TO_TICKS(400));
+    send_text_locked("{\"type\":\"txhb\"}");
 }
 
 void mrrc_net_set_ptt(bool on)
@@ -444,7 +472,7 @@ void mrrc_net_set_ptt(bool on)
     char b[64];
     snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"ptt\",\"value\":%s}",
              on ? "true" : "false");
-    esp_websocket_client_send_text(s_ws, b, (int)strlen(b), pdMS_TO_TICKS(400));
+    send_text_locked(b);
     s_tx_busy = on;
     ESP_LOGI(TAG, "PTT %s", on ? "ON" : "OFF");
     if (on) mrrc_net_send_txhb();     /* capability declaration */
@@ -458,5 +486,24 @@ void mrrc_net_set_freq(int32_t hz)
     char b[80];
     snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"freq\",\"value\":%ld}",
              (long)hz);
-    esp_websocket_client_send_text(s_ws, b, (int)strlen(b), pdMS_TO_TICKS(400));
+    send_text_locked(b);
+}
+
+void mrrc_net_set_mode(const char *name)
+{
+    if (!s_ws || !s_up || !name) return;
+    char b[80];
+    snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"mode\",\"value\":\"%.7s\"}",
+             name);
+    send_text_locked(b);
+    ESP_LOGI(TAG, "mode -> %s", name);
+}
+
+void mrrc_net_set_span(int idx)
+{
+    if (!s_ws || !s_up) return;
+    char b[64];
+    snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"scope_span\",\"value\":%d}", idx);
+    send_text_locked(b);
+    ESP_LOGI(TAG, "span -> %d", idx);
 }

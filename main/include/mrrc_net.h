@@ -46,3 +46,5 @@ bool mrrc_net_tx_busy(void);
  * once on release, so the VFO lands on the value the finger left behind even if
  * an intermediate message was dropped. */
 void mrrc_net_set_freq(int32_t hz);
+void mrrc_net_set_mode(const char *name);
+void mrrc_net_set_span(int idx);
