@@ -39,6 +39,7 @@
 #include "esp_http_client.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "lwip/ip6_addr.h"
 #include "esp_timer.h"
 #include "esp_tls.h"
 #include "esp_wifi.h"
@@ -738,6 +739,29 @@ static void ws_start(void)
 /* ── supervisor ──────────────────────────────────────────────────── */
 static void ws_stop(void);
 
+/* Wait up to ~5 s for a global IPv6 address before the first connect.  With
+ * the IPv6-first resolver, connecting before SLAAC has produced a global
+ * address either fails fast (no route) or stalls for the whole connect timeout
+ * before the v4 fallback — that stall is the multi-second startup delay seen
+ * after the IPv6 change.  Once a global v6 address exists, login and the
+ * WebSocket go straight over v6. */
+static void wait_ipv6_ready(void)
+{
+#if CONFIG_LWIP_IPV6
+    static bool waited;
+    if (waited || !s_sta_netif) return;
+    waited = true;
+    for (int i = 0; i < 50; i++) {               /* 50 x 100 ms = 5 s max */
+        esp_ip6_addr_t v6[3] = { 0 };
+        const int n = esp_netif_get_all_ip6(s_sta_netif, v6);
+        for (int k = 0; k < n; k++) {
+            if (!ip6_addr_islinklocal((const ip6_addr_t *)&v6[k])) return;
+        }
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+#endif
+}
+
 static void net_task(void *arg)
 {
     wifi_start();
@@ -764,6 +788,7 @@ static void net_task(void *arg)
         }
 
         if (s_wifi_up && !s_token[0]) {
+            wait_ipv6_ready();
             if (!login()) {
                 vTaskDelay(pdMS_TO_TICKS(10000));
                 continue;
