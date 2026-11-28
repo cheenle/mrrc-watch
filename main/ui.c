@@ -470,10 +470,19 @@ static void draw_smeter(const ui_state_t *st, dirty_t *d)
     plate(&font_small, x, Y_SMET + 4, b, C_TEXT, C_FIELD);
     x += font_width(&font_small, b) + 16;
 
-    /* 12 segments, filled from s_meter (0..255) */
+    /* 12 segments, filled from s_meter (0..255).
+     *
+     * The rig's S-meter is NOT linear: raw 0..255 maps onto the S_UNIT_LEVELS
+     * ladder (FT-710: S9 = 130, +20 = 172, +60 = 255).  A straight raw/256*12
+     * fill therefore showed a real S9 as a half bar, which is why the meter
+     * "read low".  Fill against the ladder instead. */
+    static const uint8_t s_ladder[12] = { 0, 12, 27, 40, 55, 65,
+                                          80, 95, 112, 130, 150, 172 };
     const int segs = 12, seg_w = 14, seg_gap = 3;
     int bar_w = segs * (seg_w + seg_gap);
-    int filled = (st->s_meter * segs) / 256;
+    int filled = 0;
+    for (int i = 0; i < segs; i++)
+        if ((int)st->s_meter >= s_ladder[i]) filled = i + 1;
     for (int i = 0; i < segs; i++) {
         fill(x + i * (seg_w + seg_gap), Y_SMET + 5, seg_w, 14,
              i < filled ? C_ACCENT : C_FIELD_D);

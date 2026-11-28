@@ -150,6 +150,22 @@ static esp_err_t status_get(httpd_req_t *req)
         }
     }
     cJSON_AddStringToObject(o, "ip", ipbuf);
+
+    /* All IPv6 addresses the STA holds (link-local + global), so "no global
+     * v6 -> the router's Router Advertisements are not being accepted" is
+     * visible from the settings page, not only from the boot log. */
+    {
+        esp_ip6_addr_t v6[3] = { 0 };
+        const int n = sta ? esp_netif_get_all_ip6(sta, v6) : 0;
+        char v6buf[3][46] = { 0 };
+        cJSON *v6arr = cJSON_CreateArray();
+        for (int i = 0; i < n && i < 3; i++) {
+            inet_ntop(AF_INET6, &v6[i].addr, v6buf[i], sizeof v6buf[i]);
+            cJSON_AddItemToArray(v6arr, cJSON_CreateString(v6buf[i]));
+        }
+        cJSON_AddNumberToObject(o, "ipv6_count", (double)n);
+        cJSON_AddItemToObject(o, "ipv6", v6arr);
+    }
     cJSON_AddNumberToObject(o, "heap_free", (double)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
     cJSON_AddNumberToObject(o, "heap_min", (double)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL));
     return send_json(req, o, NULL);

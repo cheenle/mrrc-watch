@@ -98,6 +98,7 @@ static volatile bool s_wifi_up;
 static bool s_net_inited, s_wifi_started, s_ap_on;
 static char s_ap_ssid[33];
 static int s_rssi = -127;
+static esp_netif_t *s_sta_netif;
 /* Uplink send failures and socket drops: the two numbers that explain a
  * transmission that stops in the middle. */
 static uint32_t s_send_fail, s_ws_drops;
@@ -355,21 +356,18 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
          * and sending 41 handed the server a frame with a trailing NUL, which
          * it rejected silently — no error, and no spectrum ever arrived
          * (measured: spec_ok stayed 0 while audio frames flowed). */
-        /* Profile choice matters on the public path: "high" is 1702 B per frame
-         * at ~11 fps (~150 kbit/s) that shares one TCP connection with the
-         * audio, so a big frame can sit in front of a 20 ms audio frame.  "mid"
-         * is 851 B and our panel downsamples 850 bins to 410 columns anyway. */
+        /* "high" = the full 1701 B frame (0x01 + wf1 850 + wf2 850) at ~30 fps.
+         * We only draw wf1 (the wf2 is all zeros on this rig), but the operator
+         * asked for the full-frame tier: the SACK/window fix means the scope no
+         * longer starves the audio on the public path. */
         static const char k_caps[] =
-            /* "low" (852 B at a quarter of the frame rate) while the waterfall
-             * shares this socket with the audio: the server's per-socket queue
-             * is mixed, and full-size spectrum frames pushed ahead of 20 ms
-             * audio frames are what starved playback on the public path. */
-            "{\"type\":\"spectrumCaps\",\"profile\":\"low\"}";
+            "{\"type\":\"spectrumCaps\",\"profile\":\"high\"}";
         static const char k_audio[] =
             "{\"type\":\"audioCaps\",\"profile\":\"pcm16\"}";
         /* Serialize the handshake with audio/control writes from other tasks. */
         if (s_send_mtx) xSemaphoreTake(s_send_mtx, portMAX_DELAY);
-        /* TEMP: no spectrum on the audio socket (measuring the mixed queue) */
+        esp_websocket_client_send_text(s_ws, k_caps, (int)strlen(k_caps),
+                                       pdMS_TO_TICKS(500));
         esp_websocket_client_send_text(s_ws, k_audio, (int)strlen(k_audio),
                                        pdMS_TO_TICKS(500));
         /* Ask for the memory channels: they are pushed on request, not in the
@@ -470,6 +468,16 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         ip_event_got_ip_t *ev = (ip_event_got_ip_t *)data;
         ESP_LOGI(TAG, "got ip " IPSTR, IP2STR(&ev->ip_info.ip));
         s_wifi_up = true;
+#if CONFIG_LWIP_IPV6
+        /* IPv6 needs an explicit kick, exactly as the Passport does: the
+         * interface must be UP before a link-local address can be derived
+         * (calling this at create time silently does nothing), and SLAAC then
+         * follows from CONFIG_LWIP_IPV6_AUTOCONFIG on the next Router
+         * Advertisement.  Without it the STA never forms a v6 address and an
+         * IPv6-first DNS answer is unreachable. */
+        esp_err_t e6 = esp_netif_create_ip6_linklocal(s_sta_netif);
+        ESP_LOGW(TAG, "ip6 linklocal: %s", esp_err_to_name(e6));
+#endif
     }
 }
 
@@ -478,7 +486,8 @@ static esp_err_t net_init(void)
     if (s_net_inited) return ESP_OK;
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    if (!esp_netif_create_default_wifi_sta()) return ESP_FAIL;
+    s_sta_netif = esp_netif_create_default_wifi_sta();
+    if (!s_sta_netif) return ESP_FAIL;
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
