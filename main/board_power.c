@@ -60,6 +60,28 @@ esp_err_t board_power_init(i2c_master_bus_handle_t bus)
     return ESP_OK;
 }
 
+/* Software power-off.
+ *
+ * AXP2101 register 0x10 (COMMON_CONFIG) bit 0 turns every rail off except VRTC —
+ * that is exactly what XPowersLib's AXP2101::shutdown() writes, and it is the
+ * same register whose bit 1 is a restart.  Read-modify-write so the other
+ * COMMON_CONFIG bits (power-on levels, etc.) are preserved.
+ *
+ * This is what makes a 2 s press of PWR a clean shutdown; the PMIC's own ~6 s
+ * hardware path still works and cannot be intercepted by firmware. */
+esp_err_t board_power_off(void)
+{
+    if (!s_dev) return ESP_ERR_INVALID_STATE;
+    uint8_t reg = 0x10, v = 0;
+    esp_err_t err = rd(reg, &v, 1);
+    if (err != ESP_OK) return err;
+    v |= 0x01;
+    uint8_t b[2] = { 0x10, v };
+    err = i2c_master_transmit(s_dev, b, 2, 100);
+    ESP_LOGW(TAG, "power off requested (reg 0x10 = 0x%02x)", v);
+    return err;
+}
+
 bool board_power_vbus(void)
 {
     if (rd(0x00, &s_status1, 1) != ESP_OK) return false;

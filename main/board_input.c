@@ -88,8 +88,15 @@ static void input_task(void *arg)
             pwr_down = false;
             if (!pwr_fired && t - pwr_at < 1500) push(INPUT_PWR_CLICK);
         }
-        /* Held past 1.5 s: that is the PMIC's own power-off path, ignore it. */
-        if (pwr_down && t - pwr_at >= 1500) pwr_fired = true;
+        /* Two thresholds on PWR:
+         *   2 s  -> INPUT_PWR_HOLD, a clean software shutdown through the PMIC
+         *   6 s  -> the AXP2101's own hardware power-off, which firmware cannot
+         *           intercept; nothing to do here but not treat it as a click.
+         */
+        if (pwr_down && !pwr_fired && t - pwr_at >= 2000) {
+            pwr_fired = true;
+            push(INPUT_PWR_HOLD);
+        }
     }
 }
 

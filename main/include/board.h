@@ -42,6 +42,8 @@ int       board_power_battery_pct(void);   /* -1 = unknown */
 bool      board_power_charging(void);
 bool      board_power_vbus(void);
 void      board_power_dump(void);
+/* Clean shutdown through the PMIC (AXP2101 reg 0x10 bit 0). */
+esp_err_t board_power_off(void);
 
 /* ── IMU (QMI8658C, 0x6A) ─────────────────────────────────────────── */
 typedef struct {

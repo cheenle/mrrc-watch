@@ -406,6 +406,19 @@ void app_main(void)
             case INPUT_PWR_CLICK:
                 vol_mode = !vol_mode;
                 break;
+            case INPUT_PWR_HOLD:
+                /* Tell the operator, draw it, then cut the rails.  Without the
+                 * repaint the panel would freeze mid-frame and look like a
+                 * crash rather than a shutdown. */
+                ESP_LOGW(TAG, "PWR held 2 s -> shutting down");
+                ui_toast("POWER OFF");
+                ui_render(&st, NULL, NULL, NULL, NULL);
+                board_display_flush(0, 0, LCD_H_RES, LCD_V_RES);
+                vTaskDelay(pdMS_TO_TICKS(400));
+                board_power_off();
+                vTaskDelay(pdMS_TO_TICKS(1500));
+                esp_restart();      /* if the PMIC refused, reboot instead */
+                break;
             default:
                 break;
             }
