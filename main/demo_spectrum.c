@@ -1,5 +1,5 @@
 /*
- * Synthetic spectrum, used until the Wi-Fi + WebSocket client is ported.
+ * Synthetic spectrum, used only until the first live WebSocket frame arrives.
  *
  * It matches the FT-710's real statistics: a noise floor around 80..95 of 255
  * with speech-independent ripple, plus a few drifting carriers that rise to

@@ -12,8 +12,9 @@
 # Notes that cost time to find:
 #   * the remote path must stay RELATIVE — an unquoted ~ is expanded locally and
 #     becomes /home/... which macOS refuses to create (autofs owns /home)
-#   * sdkconfig is generated, so it is not synced; if sdkconfig.defaults is
-#     newer, the stale one is deleted so new Kconfig symbols take effect
+#   * sdkconfig is generated and excluded from rsync; after a defaults reset,
+#     the local one is copied over SSH so credentials stay out of Git while the
+#     remote build still uses the same provisioning
 #   * the component manager needs the LAN proxy (proxy.env) or it crawls
 set -euo pipefail
 
@@ -35,17 +36,36 @@ fi
 echo "== sync source -> $REMOTE_USER@$REMOTE_HOST:$REMOTE =="
 ssh "$REMOTE_USER@$REMOTE_HOST" "mkdir -p $REMOTE"
 rsync -a --delete \
-      --exclude build --exclude managed_components --exclude dependencies.lock \
+      --exclude build --exclude managed_components \
       --exclude sdkconfig --exclude sdkconfig.old --exclude .git \
       "$HERE/" "$REMOTE_USER@$REMOTE_HOST:$REMOTE/"
+
+echo "== prepare remote config on $REMOTE_HOST ($IDF) =="
+# Two layers, both explicit:
+#   sdkconfig.defaults        tracked, no secrets (Wi-Fi/server/cert empty)
+#   sdkconfig.defaults.local  untracked, a developer's own bench credentials
+# Copying a whole local sdkconfig instead (what this used to do) silently froze
+# every build at whatever that file happened to contain — that is how a stale
+# sdkconfig kept CONFIG_ESP_TLS_INSECURE off while the tracked defaults asked
+# for it.
+LOCAL_DEFAULTS=";sdkconfig.defaults.local"
+if [ ! -f "$HERE/sdkconfig.defaults.local" ]; then
+    LOCAL_DEFAULTS=""
+else
+    echo "   using sdkconfig.defaults.local (bench credentials, untracked)"
+fi
+ssh "$REMOTE_USER@$REMOTE_HOST" "cd $REMOTE && zsh -c '
+    source ~/$IDF/export.sh >/dev/null 2>&1
+    export SDKCONFIG_DEFAULTS=\"sdkconfig.defaults$LOCAL_DEFAULTS\"
+    if [ ! -f sdkconfig ] || [ sdkconfig -ot sdkconfig.defaults ] || [ sdkconfig -ot sdkconfig.defaults.local ]; then
+        rm -f sdkconfig sdkconfig.old
+        idf.py set-target esp32s3 >/dev/null
+    fi'"
 
 echo "== build on $REMOTE_HOST ($IDF) =="
 ssh "$REMOTE_USER@$REMOTE_HOST" "cd $REMOTE && $PROXY_ENV zsh -c '
     source ~/$IDF/export.sh >/dev/null 2>&1
-    if [ ! -f sdkconfig ] || [ sdkconfig -ot sdkconfig.defaults ]; then
-        rm -f sdkconfig sdkconfig.old
-        idf.py set-target esp32s3 >/dev/null
-    fi
+    export SDKCONFIG_DEFAULTS=\"sdkconfig.defaults$LOCAL_DEFAULTS\"
     idf.py build'" 2>&1 | tail -25
 
 echo "== fetch artefacts =="

@@ -3,10 +3,10 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "esp_err.h"
 #include "ui.h"
 
-/* Radio state as the link layer keeps it (the Passport's mrrc_state_t, minus
- * the channel list this board does not use yet). */
+/* Radio state as the link layer keeps it; memory channels are stored separately. */
 typedef struct {
     int32_t  freq_hz, vfo_a_hz, vfo_b_hz;
     char     vfo, mode_name[12], band_name[8];
@@ -23,6 +23,9 @@ typedef struct {
 void mrrc_net_start(void);
 bool mrrc_net_up(void);
 int  mrrc_net_rssi(void);
+esp_err_t mrrc_net_ap_start(void);
+bool mrrc_net_ap_on(void);
+const char *mrrc_net_ap_ssid(void);
 void mrrc_state_lock(void);
 void mrrc_state_unlock(void);
 
@@ -30,7 +33,7 @@ void mrrc_state_unlock(void);
 void mrrc_net_snapshot(mrrc_state_t *out, uint8_t *spec, uint32_t *spec_seq,
                        bool *link_up);
 
-/* Downlink audio frames received so far (audio itself is the next stage). */
+/* Downlink audio frames received so far. */
 uint32_t mrrc_net_audio_frames(void);
 uint32_t mrrc_net_send_fail(void);
 uint32_t mrrc_net_ws_drops(void);
@@ -42,7 +45,7 @@ void mrrc_net_ws_stats(uint32_t *spec_ok, uint32_t *spec_short, uint32_t *last_l
 /* Binary frame on the same socket (uplink audio), and the TX control pair. */
 bool mrrc_net_send_bin(const void *data, size_t len);
 void mrrc_net_send_txhb(void);
-void mrrc_net_set_ptt(bool on);
+bool mrrc_net_set_ptt(bool on);
 bool mrrc_net_tx_busy(void);
 
 /* Ask the server to tune the radio.  Sent both while dragging (throttled) and

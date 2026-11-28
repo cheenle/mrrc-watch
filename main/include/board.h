@@ -29,8 +29,9 @@ bool      board_touch_read(touch_point_t *p);
 /* ── audio ────────────────────────────────────────────────────────── */
 esp_err_t board_audio_init(i2c_master_bus_handle_t bus);
 size_t    board_spk_write(const int16_t *pcm48k, size_t samples);
-/* 16 kHz mono capture (the codec runs at 48 kHz; this decimates 3:1). */
+/* 16 kHz mono capture, downmixed from the stereo ADC. */
 size_t    board_mic_read(int16_t *pcm16k, size_t samples);
+bool      board_audio_mic_ready(void);
 void      board_audio_pa(bool on);
 void      board_audio_set_volume(int pct);
 int       board_audio_volume(void);

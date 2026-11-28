@@ -3,10 +3,10 @@
 ## SH8601/CO5300-class controller; the docs call it CO5300, the driver they
 ## ship is SH8601 and it is the one that actually initialises this panel).
 dependencies:
-  idf: ">=5.3"
-  waveshare/esp_lcd_sh8601: "*"
-  espressif/esp_lcd_touch: "*"
-  espressif/esp_lcd_touch_ft5x06: "*"
-  espressif/esp_lcd_touch_cst816s: "*"
-  espressif/esp_codec_dev: "*"
-  espressif/esp_websocket_client: "*"
+  idf: ">=5.4,<5.5"
+  waveshare/esp_lcd_sh8601: "2.0.0"
+  espressif/esp_lcd_touch: "1.2.1"
+  espressif/esp_lcd_touch_ft5x06: "1.1.1"
+  espressif/esp_lcd_touch_cst816s: "1.1.2"
+  espressif/esp_codec_dev: "1.6.2"
+  espressif/esp_websocket_client: "1.8.0"

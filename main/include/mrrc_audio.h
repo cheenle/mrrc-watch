@@ -14,7 +14,7 @@ void mrrc_audio_mute(bool on);
 void mrrc_audio_start(void);
 
 /* Uplink: stream microphone PCM16 at 16 kHz until tx_stop(). */
-void mrrc_audio_tx_start(void);
+bool mrrc_audio_tx_start(void);
 void mrrc_audio_tx_stop(void);
 bool mrrc_audio_tx_active(void);
 

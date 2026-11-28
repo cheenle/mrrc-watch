@@ -20,6 +20,7 @@
  */
 #include "board.h"
 #include "board_pins.h"
+#include "mrrc_cfg.h"
 
 #include <string.h>
 
@@ -150,7 +151,7 @@ esp_err_t board_display_init(void)
     }
     memset(s_fb, 0, fb_bytes);
     board_display_flush(0, 0, LCD_H_RES, LCD_V_RES);
-    board_display_brightness(80);
+    board_display_brightness(mrrc_cfg_load()->backlight);
 
     ESP_LOGI(TAG, "SH8601 QSPI %dx%d up, fb in PSRAM, free heap=%u",
              LCD_H_RES, LCD_V_RES, (unsigned)esp_get_free_heap_size());

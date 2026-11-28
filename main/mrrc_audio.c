@@ -9,8 +9,8 @@
  *                                          mrrc_net before we see it)
  *   uplink    [0x01][0x02][pcm 320 samples]  = 642 B per 20 ms
  *
- * Why tag 0x02 and not 0x00: 0x00 means *48 kHz* PCM on the server, and playing
- * 48 kHz through a 16 kHz codec bus runs at 3x speed.  We declare
+ * Why tag 0x02 and not 0x00: 0x00 means *48 kHz* PCM on the server, which
+ * would play three times too slowly on the 16 kHz codec bus.  We declare
  * {"type":"audioCaps","profile":"pcm16"} on connect so both directions are
  * 16 kHz and the server resamples for the radio.
  *
@@ -32,9 +32,11 @@
 
 static const char *TAG = "aud";
 
-#define RATE        16000
-#define FRAME       320                 /* 20 ms */
-#define RB_BYTES    (48 * 1024)         /* 1.5 s of 16 kHz mono */
+#define RATE          16000
+#define FRAME         320               /* 20 ms */
+#define RB_BYTES      (48 * 1024)       /* 1.5 s of 16 kHz mono */
+#define AUDIO_CHAN_TX 0x01
+#define AUDIO_TAG_16K 0x02
 
 static uint8_t          *s_rb;
 static volatile size_t   s_r, s_w, s_used;
@@ -42,7 +44,6 @@ static SemaphoreHandle_t s_mtx;
 static volatile bool     s_muted;
 static volatile bool     s_tx_want;
 static int64_t           s_last_feed_us;
-static volatile bool     s_drain_req;
 
 static uint32_t s_play_frames, s_tx_frames, s_drop_tx, s_underruns;
 
@@ -120,7 +121,7 @@ static void rb_flush(void)
 /* ── downlink ────────────────────────────────────────────────────── */
 void mrrc_audio_feed(const uint8_t *data, size_t len)
 {
-    if (!data || len < 3) return;
+    if (!data || len < 3 || !s_rb || !s_mtx) return;
 
     const int64_t now = esp_timer_get_time();
     if (s_last_feed_us && now - s_last_feed_us > 1000000) {
@@ -133,8 +134,14 @@ void mrrc_audio_feed(const uint8_t *data, size_t len)
         s_drop_tx++;
         return;
     }
-    if (data[0] == 0x02 || data[0] == 0x00) {
+    if (data[0] == AUDIO_TAG_16K) {
         rb_put(data + 1, len - 1);
+    } else if (data[0] == 0x00) {
+        static uint32_t rejected;
+        if ((rejected++ % 100) == 0) {
+            ESP_LOGW(TAG, "48 kHz downlink not supported; negotiate pcm16 (%u frames)",
+                     (unsigned)rejected);
+        }
     }
 }
 
@@ -167,9 +174,6 @@ static void play_task(void *arg)
 }
 
 /* ── uplink ──────────────────────────────────────────────────────── */
-#define AUDIO_CHAN_TX 0x01
-#define AUDIO_TAG_16K 0x02
-
 /* ── TX level control ──────────────────────────────────────────────
  * Measured while transmitting: the uplink peaked at -18 dBFS but the radio's
  * ALC only flickered at the start of each word (31 % at the onset, then 0 %)
@@ -279,12 +283,12 @@ static void tx_task(void *arg)
     vTaskDelete(NULL);
 }
 
-void mrrc_audio_tx_start(void)
+bool mrrc_audio_tx_start(void)
 {
     /* Guard on the task handle, not on s_tx_want: a fast press-release-press
      * catches the previous task still unwinding, and two uplink tasks would
      * interleave 20 ms frames on the same socket. */
-    if (s_tx_task) return;
+    if (s_tx_task || !s_rb || !s_mtx || !board_audio_mic_ready()) return false;
     s_tx_want = true;
     rb_flush();                     /* drop the pre-key backlog */
     mrrc_audio_mute(true);
@@ -295,7 +299,9 @@ void mrrc_audio_tx_start(void)
         s_tx_want = false;
         mrrc_audio_mute(false);
         ESP_LOGE(TAG, "no memory for the uplink task");
+        return false;
     }
+    return true;
 }
 
 void mrrc_audio_tx_stop(void)
@@ -304,7 +310,7 @@ void mrrc_audio_tx_stop(void)
     mrrc_audio_mute(false);
 }
 
-bool mrrc_audio_tx_active(void) { return s_tx_want; }
+bool mrrc_audio_tx_active(void) { return s_tx_task != NULL; }
 
 void mrrc_audio_stats(uint32_t *play, uint32_t *tx, uint32_t *underrun,
                       uint32_t *dropped, size_t *queued)
@@ -324,7 +330,6 @@ void mrrc_audio_start(void)
         ESP_LOGE(TAG, "no ring buffer");
         return;
     }
-    (void)s_drain_req;
     xTaskCreatePinnedToCore(play_task, "play", 6144, NULL, 7, NULL, 1);
     ESP_LOGI(TAG, "audio up: 16 kHz PCM both ways, ring %d KB", RB_BYTES / 1024);
 }

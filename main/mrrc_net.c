@@ -17,19 +17,21 @@
  *                [0x00] downlink audio, then the codec tag
  *                [0x02] spectrum: [0x02][version][850 bins]
  *
- * Audio is the next stage; this module only draws the screen, so the 0x00
- * frames are counted and dropped.
+ * Downlink 0x00 frames feed the audio player; uplink microphone audio uses
+ * channel 0x01.
  */
 #include "board.h"
 #include "mrrc_audio.h"
 #include "mrrc_cfg.h"
 #include "mrrc_net.h"
 #include "ui.h"
+#include "web_config.h"
 
 #include <stdio.h>
 #include <string.h>
 
 #include "cJSON.h"
+#include "esp_check.h"
 #include "esp_event.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -41,6 +43,25 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+
+/* TLS policy.
+ *
+ * Self-signed certificates are the norm on these boxes (issuer == subject, and
+ * the CN is a name the box may not even be reachable under), so strict
+ * verification cannot be the default: it would leave every box that is not
+ * provisioned with its exact PEM unable to connect.  The default is therefore
+ * "encrypt, do not authenticate" — the link to the box is TLS-encrypted and the
+ * password still has to be right, it is just not pinned.
+ *
+ * CONFIG_MRRC_TLS_VERIFY=y turns on real verification using the PEM stored in
+ * NVS by the settings page (or the Kconfig default).  Someone deploying this
+ * beyond a hobby LAN wants that on; for the field it cannot be mandatory.
+ */
+#if CONFIG_MRRC_TLS_VERIFY
+#define MRRC_TLS_SKIP_CN 0
+#else
+#define MRRC_TLS_SKIP_CN 1
+#endif
 
 static const char *TAG = "net";
 
@@ -65,8 +86,11 @@ static SemaphoreHandle_t s_send_mtx;
 static char s_token[TOKEN_MAX];
 static char s_auth[TOKEN_MAX + 32];
 static char s_acc[WS_FRAME_MAX];
+static uint8_t s_bin_acc[WS_FRAME_MAX];
 static volatile bool s_up;
 static volatile bool s_wifi_up;
+static bool s_net_inited, s_wifi_started, s_ap_on;
+static char s_ap_ssid[33];
 static int s_rssi = -127;
 /* Uplink send failures and socket drops: the two numbers that explain a
  * transmission that stops in the middle. */
@@ -77,7 +101,6 @@ static uint32_t s_send_fail, s_ws_drops;
 static mrrc_state_t g_state;
 static uint8_t g_spec[MRRC_BINS];
 static volatile uint32_t g_spec_seq;
-static volatile uint32_t g_state_seq;
 static uint32_t s_rx_audio_frames;
 static uint32_t s_spec_frames, s_spec_short, s_last_spec_len;
 static volatile bool s_tx_busy;        /* half duplex: radio is not receiving */
@@ -95,7 +118,24 @@ void mrrc_state_unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
 bool mrrc_net_up(void) { return s_up; }
 int  mrrc_net_rssi(void) { return s_rssi; }
 
-static void bump_main(void)  { g_state_seq++; }
+static bool tls_cert_ready(void)
+{
+    return strstr(s_cfg->cert_pem, "-----BEGIN CERTIFICATE-----") &&
+           strstr(s_cfg->cert_pem, "-----END CERTIFICATE-----");
+}
+
+/* A pinned PEM is only handed to the TLS stack when verification is enabled;
+ * otherwise the client falls back to CONFIG_ESP_TLS_INSECURE behaviour. */
+static const char *tls_cert_or_null(void)
+{
+#if CONFIG_MRRC_TLS_VERIFY
+    return tls_cert_ready() ? s_cfg->cert_pem : NULL;
+#else
+    return NULL;
+#endif
+}
+
+static void bump_main(void)  { g_state.seq++; }
 static void bump_meter(void) { g_state.meter_seq++; }
 
 /* ── field application (same mapping as the Passport, minus the channels) ── */
@@ -169,7 +209,7 @@ static void handle_json(const char *json, int len)
     mrrc_state_lock();
     if (!strcmp(type, "fullState")) {
         apply_object(cJSON_GetObjectItem(root, "data"));
-        g_state_seq++;
+        g_state.seq++;
     } else if (!strcmp(type, "stateUpdate")) {
         apply_object(cJSON_GetObjectItem(root, "fields"));
     } else if (!strcmp(type, "value")) {
@@ -229,8 +269,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
             "{\"type\":\"spectrumCaps\",\"profile\":\"high\"}";
         static const char k_audio[] =
             "{\"type\":\"audioCaps\",\"profile\":\"pcm16\"}";
-        /* s_up is not set yet, so send_text_locked() would refuse: take the
-         * lock directly for the two handshake frames. */
+        /* Serialize the handshake with audio/control writes from other tasks. */
         if (s_send_mtx) xSemaphoreTake(s_send_mtx, portMAX_DELAY);
         esp_websocket_client_send_text(s_ws, k_caps, (int)strlen(k_caps),
                                        pdMS_TO_TICKS(500));
@@ -248,18 +287,31 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         s_ws_drops++;
         ESP_LOGW(TAG, "/WSterminal disconnected (#%u)", (unsigned)s_ws_drops);
         s_up = false;
+        s_tx_busy = false;
         break;
 
     case WEBSOCKET_EVENT_DATA:
         if (!ev) break;
 
-        if (ev->op_code == 0x02 && ev->data_ptr && ev->data_len > 1) {
-            const uint8_t *p = (const uint8_t *)ev->data_ptr;
+        if (ev->op_code == 0x02) {
+            if (!ev->data_ptr || ev->payload_len <= 0 || ev->payload_len > WS_FRAME_MAX ||
+                ev->payload_offset < 0 || ev->data_len < 0 ||
+                ev->payload_offset > ev->payload_len ||
+                ev->data_len > ev->payload_len - ev->payload_offset) {
+                ESP_LOGW(TAG, "invalid binary frame chunk");
+                break;
+            }
+            memcpy(s_bin_acc + ev->payload_offset, ev->data_ptr, (size_t)ev->data_len);
+            if (ev->payload_offset + ev->data_len < ev->payload_len) break;
+            if (ev->payload_len <= 1) break;
+
+            const uint8_t *p = s_bin_acc;
+            const size_t len = (size_t)ev->payload_len;
             if (p[0] == 0x02) {
                 /* [0x02][version][850 bins] (the server prepends the channel
                  * byte to the same frame /WSspectrum sends). */
-                size_t n = (size_t)ev->data_len - 2;
-                s_last_spec_len = (uint32_t)ev->data_len;
+                size_t n = len - 2;
+                s_last_spec_len = (uint32_t)len;
                 if (s_tx_busy) break;   /* stale before it is drawn */
                 if (n >= MRRC_BINS) {
                     s_spec_frames++;
@@ -274,7 +326,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                 /* Skip the channel byte: mrrc_audio_feed works from the codec
                  * tag onward. */
                 s_rx_audio_frames++;
-                mrrc_audio_feed(p + 1, (size_t)ev->data_len - 1);
+                mrrc_audio_feed(p + 1, len - 1);
             }
             break;
         }
@@ -282,6 +334,12 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         if (ev->op_code != 0x01 || ev->payload_len <= 0 || !ev->data_ptr) break;
         if (ev->payload_len > WS_FRAME_MAX) {
             ESP_LOGW(TAG, "text frame too big: %d B", ev->payload_len);
+            break;
+        }
+        if (ev->payload_offset < 0 || ev->data_len < 0 ||
+            ev->payload_offset > ev->payload_len ||
+            ev->data_len > ev->payload_len - ev->payload_offset) {
+            ESP_LOGW(TAG, "invalid text frame chunk");
             break;
         }
         if (ev->payload_offset == 0) memset(s_acc, 0, sizeof s_acc);
@@ -293,6 +351,7 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     case WEBSOCKET_EVENT_ERROR:
         ESP_LOGW(TAG, "/WSterminal transport error");
         s_up = false;
+        s_tx_busy = false;
         break;
 
     default:
@@ -316,11 +375,12 @@ static void wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
     }
 }
 
-static esp_err_t wifi_start(void)
+static esp_err_t net_init(void)
 {
+    if (s_net_inited) return ESP_OK;
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    if (!esp_netif_create_default_wifi_sta()) return ESP_FAIL;
 
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     ESP_ERROR_CHECK(esp_wifi_init(&cfg));
@@ -328,14 +388,50 @@ static esp_err_t wifi_start(void)
                                                         wifi_event, NULL, NULL));
     ESP_ERROR_CHECK(esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP,
                                                         wifi_event, NULL, NULL));
+    s_net_inited = true;
+    return ESP_OK;
+}
 
+esp_err_t mrrc_net_ap_start(void)
+{
+    if (s_ap_on) return ESP_OK;
+    ESP_RETURN_ON_ERROR(net_init(), TAG, "net init");
+    if (!esp_netif_create_default_wifi_ap()) return ESP_FAIL;
+
+    uint8_t mac[6] = { 0 };
+    ESP_RETURN_ON_ERROR(esp_wifi_get_mac(WIFI_IF_STA, mac), TAG, "AP MAC");
+    wifi_config_t ap = { 0 };
+    snprintf((char *)ap.ap.ssid, sizeof ap.ap.ssid, "MRRC-Watch-%02X%02X", mac[4], mac[5]);
+    ap.ap.ssid_len = (uint8_t)strlen((char *)ap.ap.ssid);
+    ap.ap.channel = 6;
+    ap.ap.max_connection = 4;
+    ap.ap.authmode = WIFI_AUTH_OPEN;
+    snprintf(s_ap_ssid, sizeof s_ap_ssid, "%s", (char *)ap.ap.ssid);
+
+    ESP_RETURN_ON_ERROR(esp_wifi_set_mode(WIFI_MODE_APSTA), TAG, "APSTA mode");
+    ESP_RETURN_ON_ERROR(esp_wifi_set_config(WIFI_IF_AP, &ap), TAG, "AP config");
+    if (!s_wifi_started) {
+        ESP_RETURN_ON_ERROR(esp_wifi_start(), TAG, "WiFi start");
+        s_wifi_started = true;
+    }
+    s_ap_on = true;
+    ESP_LOGW(TAG, "config AP up: ssid='%s' http://192.168.4.1/", s_ap_ssid);
+    return ESP_OK;
+}
+
+bool mrrc_net_ap_on(void) { return s_ap_on; }
+const char *mrrc_net_ap_ssid(void) { return s_ap_ssid; }
+
+static esp_err_t wifi_start(void)
+{
+    ESP_RETURN_ON_ERROR(net_init(), TAG, "net init");
     wifi_config_t wc = { 0 };
     snprintf((char *)wc.sta.ssid, sizeof wc.sta.ssid, "%.31s", s_cfg->ssid);
     snprintf((char *)wc.sta.password, sizeof wc.sta.password, "%.63s", s_cfg->pass);
     wc.sta.threshold.authmode = WIFI_AUTH_OPEN;
     wc.sta.pmf_cfg.capable = true;
 
-    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_mode(s_ap_on ? WIFI_MODE_APSTA : WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
     /* No modem sleep.  The uplink is a sustained 256 kbit/s (642 B every 20 ms)
      * while keyed, and MIN_MODEM parks the radio between DTIM beacons: measured
@@ -343,7 +439,10 @@ static esp_err_t wifi_start(void)
      * server logged "Terminal client disconnected during TX! Forcing RX."
      * WIFI_PS_NONE costs idle power, which the backlight already dominates. */
     ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
-    ESP_ERROR_CHECK(esp_wifi_start());
+    if (!s_wifi_started) {
+        ESP_ERROR_CHECK(esp_wifi_start());
+        s_wifi_started = true;
+    }
     /* 40 MHz when the AP allows it: the uplink is a 256 kbit/s sustained stream
      * and doubling the airtime per frame is the cheapest way to keep it alive on
      * a weak link.  Harmless when the AP is 20 MHz-only. */
@@ -358,19 +457,32 @@ static bool login(void)
 {
     char url[128];
     snprintf(url, sizeof url, "https://%s:%d/api/auth/login", s_cfg->host, s_cfg->port);
-    char body[96];
-    snprintf(body, sizeof body, "{\"password\":\"%s\"}", s_cfg->srv_pass);
+    cJSON *login = cJSON_CreateObject();
+    if (!login) return false;
+    if (!cJSON_AddStringToObject(login, "password", s_cfg->srv_pass)) {
+        cJSON_Delete(login);
+        return false;
+    }
+    char *body = cJSON_PrintUnformatted(login);
+    cJSON_Delete(login);
+    if (!body) return false;
 
     esp_http_client_config_t cfg = {
         .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = 8000,
-        /* the box serves a self-signed certificate (issuer == subject) */
+        .cert_pem = tls_cert_or_null(),
+        /* The box's certificate usually names a host that does not match the
+         * address in use, so the common-name check is skipped either way; with
+         * MRRC_TLS_VERIFY the chain is still pinned to the PEM. */
         .skip_cert_common_name_check = true,
         .crt_bundle_attach = NULL,
     };
     esp_http_client_handle_t cli = esp_http_client_init(&cfg);
-    if (!cli) return false;
+    if (!cli) {
+        cJSON_free(body);
+        return false;
+    }
     esp_http_client_set_header(cli, "Content-Type", "application/json");
     esp_http_client_set_post_field(cli, body, (int)strlen(body));
 
@@ -379,12 +491,18 @@ static bool login(void)
     if (esp_http_client_open(cli, (int)strlen(body)) == ESP_OK) {
         esp_http_client_write(cli, body, (int)strlen(body));
         esp_http_client_fetch_headers(cli);
-        int n = esp_http_client_read(cli, resp, sizeof resp - 1);
-        if (n > 0) resp[n] = 0;
+        size_t used = 0;
+        while (used < sizeof resp - 1) {
+            int n = esp_http_client_read(cli, resp + used, sizeof resp - 1 - used);
+            if (n <= 0) break;
+            used += (size_t)n;
+        }
+        resp[used] = 0;
         code = esp_http_client_get_status_code(cli);
     }
     esp_http_client_close(cli);
     esp_http_client_cleanup(cli);
+    cJSON_free(body);
 
     if (code != 200) {
         ESP_LOGE(TAG, "login failed (HTTP %d) %s", code, resp);
@@ -421,6 +539,7 @@ static void ws_start(void)
         .network_timeout_ms = 10000,
         .ping_interval_sec = 15,
         .pingpong_timeout_sec = 25,
+        .cert_pem = tls_cert_or_null(),
         .skip_cert_common_name_check = true,
     };
     s_ws = esp_websocket_client_init(&cfg);
@@ -437,9 +556,20 @@ static void net_task(void *arg)
 {
     wifi_start();
     int64_t last_rssi = 0;
+    int64_t down_since = 0;
 
     while (1) {
         int64_t now = esp_timer_get_time() / 1000;
+
+        if (!s_wifi_up) {
+            if (!down_since) down_since = now;
+            if (now - down_since > 10000 && !s_ap_on) {
+                ESP_LOGW(TAG, "WiFi unavailable; raising the configuration AP");
+                web_config_portal();
+            }
+        } else {
+            down_since = 0;
+        }
 
         if (now - last_rssi > 5000) {
             last_rssi = now;
@@ -469,7 +599,25 @@ void mrrc_net_start(void)
     g_state.power_w = 0;
     g_state.freq_hz = 0;
     snprintf(g_state.mode_name, sizeof g_state.mode_name, "---");
-    xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 5, NULL, 0);
+    ESP_ERROR_CHECK(net_init());
+
+    /* Provisioning needs credentials; a certificate is only required when the
+     * operator asked for verification (see the TLS policy above). */
+    const bool configured = s_cfg->ssid[0] && s_cfg->host[0] && s_cfg->srv_pass[0]
+#if CONFIG_MRRC_TLS_VERIFY
+                            && tls_cert_ready()
+#endif
+                            ;
+    web_config_start();
+    if (configured) {
+        xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 5, NULL, 0);
+    } else {
+        ESP_LOGW(TAG, "radio link offline until provisioned; settings page remains available");
+    }
+    if (web_config_portal_requested() || !configured) {
+        web_config_portal();
+        web_config_clear_portal_request();
+    }
 }
 
 void mrrc_net_snapshot(mrrc_state_t *out, uint8_t *spec, uint32_t *spec_seq,
@@ -531,16 +679,18 @@ void mrrc_net_send_txhb(void)
     ESP_LOGI(TAG, "txhb sent=%d", ok);
 }
 
-void mrrc_net_set_ptt(bool on)
+bool mrrc_net_set_ptt(bool on)
 {
-    if (!s_ws || !s_up) return;
+    if (!on) s_tx_busy = false;
+    if (!s_ws || !s_up) return false;
     char b[64];
     snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"ptt\",\"value\":%s}",
              on ? "true" : "false");
-    send_text_locked(b);
-    s_tx_busy = on;
-    ESP_LOGI(TAG, "PTT %s", on ? "ON" : "OFF");
-    if (on) mrrc_net_send_txhb();     /* capability declaration */
+    const bool ok = send_text_locked(b);
+    s_tx_busy = on && ok;
+    ESP_LOGI(TAG, "PTT %s sent=%d", on ? "ON" : "OFF", ok);
+    if (on && ok) mrrc_net_send_txhb();     /* capability declaration */
+    return ok;
 }
 
 bool mrrc_net_tx_busy(void) { return s_tx_busy; }

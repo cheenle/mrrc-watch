@@ -2,9 +2,8 @@
  * MRRC terminal — Waveshare ESP32-S3-Touch-AMOLED-2.06
  *
  * Boot order: shared I2C first (touch, PMIC, IMU, RTC all sit on it), then
- * display, then audio.  The loop currently drives the terminal UI from a
- * simulated radio state (demo_spectrum.c); the Wi-Fi + four-WebSocket client
- * from the 1.54" firmware is the next thing to port in.
+ * display, then audio.  The UI uses the live /WSterminal state and spectrum;
+ * demo_spectrum.c is used only until the first real spectrum frame arrives.
  *
  * Touch, microphone, IMU and RTC are all live and logged, so the panel, the
  * audio path and the sensors stay verified while the UI work continues.
@@ -12,9 +11,11 @@
 #include "board.h"
 #include "board_pins.h"
 #include "mrrc_audio.h"
+#include "mrrc_cfg.h"
 #include "board_input.h"
 #include "driver/gpio.h"
 #include "mrrc_net.h"
+#include "web_config.h"
 #include "ui.h"
 
 #include <math.h>
@@ -202,9 +203,10 @@ void app_main(void)
                 touch_hits++;
                 t_last_touch = now;
                 if (dimmed) {
-                    board_display_brightness(80);
+                    const int brightness = mrrc_cfg_load()->backlight;
+                    board_display_brightness(brightness);
                     dimmed = false;
-                    ESP_LOGI(TAG, "backlight -> 80%% (touch)");
+                    ESP_LOGI(TAG, "backlight -> %d%% (touch)", brightness);
                 }
             }
 
@@ -312,14 +314,16 @@ void app_main(void)
                 st.ax = imu.ax; st.ay = imu.ay; st.az = imu.az;
             }
         }
-        size_t got = board_mic_read(mic, 320);
-        if (got) {
-            int peak = 0;
-            for (size_t i = 0; i < got; i++) {
-                int a = mic[i] < 0 ? -mic[i] : mic[i];
-                if (a > peak) peak = a;
+        if (!mrrc_audio_tx_active()) {
+            size_t got = board_mic_read(mic, 320);
+            if (got) {
+                int peak = 0;
+                for (size_t i = 0; i < got; i++) {
+                    int a = mic[i] < 0 ? -mic[i] : mic[i];
+                    if (a > peak) peak = a;
+                }
+                mic_peak = peak > mic_peak ? peak : (mic_peak * 3 + peak) / 4;
             }
-            mic_peak = peak > mic_peak ? peak : (mic_peak * 3 + peak) / 4;
         }
 
         if (now - t_last_info > 1000) {
@@ -336,16 +340,15 @@ void app_main(void)
         }
 
         /* ── live state from the link ─────────────────────────────── */
-        static uint32_t spec_seq_last;
+        static bool have_live_spec;
         mrrc_net_snapshot(&radio, st.spec, &st.spec_seq, &st.link_up);
         st.rssi = mrrc_net_rssi();
-        if (st.spec_seq == spec_seq_last && radio.seq == 0) {
-            /* nothing from the server yet: keep the panel alive with the demo
-             * sweep so the scope is visibly working while Wi-Fi comes up */
+        if (st.spec_seq) have_live_spec = true;
+        if (!have_live_spec) {
+            /* Keep the panel alive only until the first real spectrum arrives. */
             demo_spectrum(st.spec, MRRC_BINS, frames);
             st.spec_seq = frames;
         }
-        spec_seq_last = st.spec_seq;
 
         static int32_t freq_prev;
         static uint32_t freq_changes;
@@ -417,13 +420,18 @@ void app_main(void)
         {
             static int stage;
             if (stage == 0 && now > 25000) {
-                stage = 1;
                 ESP_LOGW(TAG, "SELFTEST: PTT on");
-                mrrc_net_set_ptt(true);
-                mrrc_audio_tx_start();
-                ptt_on = true;
-                t_tx_start = now;
-            } else if (stage == 1 && now > 37000) {     /* 12 s keyed (meter probe) */
+                if (st.link_up && mrrc_net_set_ptt(true) && mrrc_audio_tx_start()) {
+                    stage = 1;
+                    ptt_on = true;
+                    t_tx_start = now;
+                } else {
+                    stage = 2;
+                    mrrc_audio_tx_stop();
+                    mrrc_net_set_ptt(false);
+                    ESP_LOGE(TAG, "SELFTEST: could not start TX");
+                }
+            } else if (stage == 1 && now - t_tx_start > 3000) {
                 stage = 2;
                 ESP_LOGW(TAG, "SELFTEST: PTT off");
                 mrrc_audio_tx_stop();
@@ -433,25 +441,15 @@ void app_main(void)
         }
 #endif
 
-        /* If the link blipped while the operator is still holding PTT, the
-         * server has already force-released the carrier — re-key it.  Without
-         * this the operator keeps talking into a dead microphone until they
-         * notice; measured here a 60 s transmission lost the socket twice. */
-        if (ptt_on) {
-            static bool was_up = true;
-            static int64_t rekey_at;
-            if (!st.link_up) {
-                was_up = false;
-            } else if (!was_up) {
-                was_up = true;
-                rekey_at = now;                 /* link just came back */
-            }
-            if (rekey_at && now - rekey_at > 800 && rekey_at > 0) {
-                rekey_at = 0;
-                ESP_LOGW(TAG, "link recovered during TX -> re-keying");
-                mrrc_net_set_ptt(true);
-                mrrc_net_send_txhb();
-            }
+        /* A dropped link or an exited uplink task ends the transmission.  The
+         * operator must release and press PTT again after recovery, rather than
+         * talking into a dead uplink or keying the radio automatically. */
+        if (ptt_on && (!st.link_up || !mrrc_audio_tx_active())) {
+            ESP_LOGW(TAG, "TX stopped: %s", !st.link_up ? "link lost" : "uplink stopped");
+            mrrc_audio_tx_stop();
+            mrrc_net_set_ptt(false);
+            ptt_on = false;
+            ui_toast("TX STOPPED");
         }
 
         /* ── keys: BOOT long = PTT, PWR click = FREQ/VOL ─────────── */
@@ -460,10 +458,15 @@ void app_main(void)
             switch (ev) {
             case INPUT_BOOT_LONG:
                 if (!ptt_on && st.link_up) {
-                    mrrc_net_set_ptt(true);
-                    mrrc_audio_tx_start();
-                    ptt_on = true;
-                    t_tx_start = now;
+                    if (mrrc_net_set_ptt(true) && mrrc_audio_tx_start()) {
+                        ptt_on = true;
+                        t_tx_start = now;
+                    } else {
+                        mrrc_audio_tx_stop();
+                        mrrc_net_set_ptt(false);
+                        ui_toast("TX START FAILED");
+                        ESP_LOGE(TAG, "could not start PTT/audio");
+                    }
                 }
                 break;
             case INPUT_BOOT_RELEASE:
@@ -477,6 +480,11 @@ void app_main(void)
                 vol_mode = !vol_mode;
                 break;
             case INPUT_PWR_HOLD:
+                if (ptt_on) {
+                    mrrc_audio_tx_stop();
+                    mrrc_net_set_ptt(false);
+                    ptt_on = false;
+                }
                 /* Tell the operator, draw it, then cut the rails.  Without the
                  * repaint the panel would freeze mid-frame and look like a
                  * crash rather than a shutdown. */
@@ -546,6 +554,8 @@ void app_main(void)
                      20.0f * log10f((float)(mic_peak > 0 ? mic_peak : 1) / 32768.0f),
                      imu_ok, (int)st.ax, (int)st.ay, (int)st.az, st.rtc_hour, st.rtc_min,
                      touch_hits, touch_reads, st.fps, (unsigned)esp_get_free_heap_size());
+            ESP_LOGI(TAG, "web=%d err=%d", (int)web_config_running(),
+                     web_config_last_err());
             ESP_LOGI(TAG, "heap=%u min=%u internal=%u", (unsigned)esp_get_free_heap_size(),
                      (unsigned)esp_get_minimum_free_heap_size(),
                      (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));

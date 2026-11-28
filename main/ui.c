@@ -690,8 +690,13 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
     if (menu_was != (int)s_ovl || vol_was != (s_vol_show != 0)) all = true;
     menu_was = (int)s_ovl;
     vol_was = (s_vol_show != 0);
+    bool tx_dirty = st->tx_secs != s_prev.tx_secs ||
+                    st->pwr_w != s_prev.pwr_w || st->swr != s_prev.swr ||
+                    st->id_amps != s_prev.id_amps || st->vd_volts != s_prev.vd_volts ||
+                    st->alc != s_prev.alc;
     bool spec = all || st->spec_seq != s_prev.spec_seq ||
-                st->tx_status != s_prev.tx_status;
+                st->tx_status != s_prev.tx_status ||
+                (st->tx_status > 0 && tx_dirty);
 
     dirty_t d = { .on = false };
     if (all) fill(0, 0, W, H, C_BG);
@@ -714,22 +719,25 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
         dirty_add(&d, 0, Y_PLOT, W, (Y_WF + H_WF * WF_ROW_PX) - Y_PLOT);
     }
     if (all || st->clock_sec != s_prev.clock_sec || st->battery_pct != s_prev.battery_pct ||
-        st->rssi != s_prev.rssi) {
+        st->rssi != s_prev.rssi || strcmp(st->mode_name, s_prev.mode_name)) {
         draw_top(st, &d);
     }
     if (all || st->freq_hz != s_prev.freq_hz || st->tx_status != s_prev.tx_status) {
         draw_frequency(st, &d);
     }
-    if (all || st->s_meter != s_prev.s_meter || st->s_unit[0] != s_prev.s_unit[0] ||
+    if (all || st->s_meter != s_prev.s_meter || strcmp(st->s_unit, s_prev.s_unit) ||
         st->filter_hz != s_prev.filter_hz || st->af_gain != s_prev.af_gain) {
         draw_smeter(st, &d);
     }
     if (all || st->span_hz != s_prev.span_hz) {
         draw_scope_label(st, &d);
+    }
+    if (all || st->span_hz != s_prev.span_hz || st->freq_hz != s_prev.freq_hz) {
         draw_scale(st, &d);
     }
     if (all || st->tx_status != s_prev.tx_status || st->tx_secs != s_prev.tx_secs ||
-        st->link_up != s_prev.link_up || st->ui_mode_vol != s_prev.ui_mode_vol) {
+        st->link_up != s_prev.link_up || st->ui_mode_vol != s_prev.ui_mode_vol ||
+        st->tune_step_hz != s_prev.tune_step_hz) {
         draw_chips(st, &d);
     }
 

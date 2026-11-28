@@ -12,10 +12,12 @@ idf_component_register(
         "mrrc_net.c"
         "mrrc_audio.c"
         "mrrc_cfg.c"
+        "web_config.c"
         "demo_spectrum.c"
         "ui_font.c"
         "ui_fonts.c"
     INCLUDE_DIRS "include"
+    EMBED_FILES "www/index.html"
     REQUIRES
         driver
         esp_lcd
@@ -26,7 +28,9 @@ idf_component_register(
         esp_wifi
         esp_netif
         esp_event
+        esp_app_format
         esp_http_client
+        esp_http_server
         esp_websocket_client
         json
         nvs_flash

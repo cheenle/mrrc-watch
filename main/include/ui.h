@@ -8,8 +8,7 @@
 #define MRRC_BINS 850
 
 typedef struct {
-    /* radio state (from the MRRC server once the net layer lands; simulated
-     * for now by demo_spectrum.c) */
+    /* Radio state from the MRRC server. */
     int32_t  freq_hz;
     char     mode_name[12];
     char     vfo;
@@ -23,8 +22,7 @@ typedef struct {
     int      rssi;
     int      tune_step_hz;
 
-    /* TX meters.  Only id_amps/vd_volts are reported by this backend while
-     * keyed; power/swr stay 0 and the panel prints "n/a" for them. */
+    /* Live TX meters reported by the backend. */
     float    id_amps, vd_volts;
     float    pwr_w;          /* watts, as reported during TX (0.5 W is normal
                               * for an unmodulated SSB carrier) */
@@ -81,7 +79,7 @@ void ui_volume_hide(void);
 const char *ui_mode_name(int idx);
 bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh);
 
-/* Synthetic FT-710-style spectrum until the Wi-Fi/WebSocket layer is ported:
+/* Synthetic FT-710-style spectrum used only before the first live frame:
  * a noise floor around bin value 80 plus a few drifting carriers, so the scope
  * and the waterfall have something real-looking to draw. */
 void demo_spectrum(uint8_t *bins, int n, uint32_t frame);
