@@ -27,8 +27,11 @@
 #include "ui.h"
 #include "web_config.h"
 
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
@@ -118,22 +121,91 @@ void mrrc_state_unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
 bool mrrc_net_up(void) { return s_up; }
 int  mrrc_net_rssi(void) { return s_rssi; }
 
-static bool tls_cert_ready(void)
+/* ── host resolution ───────────────────────────────────────────────
+ * The operator may type a domain, an IPv4 literal or an IPv6 literal.  What
+ * matters is that the *same* address family is used consistently for the HTTP
+ * login and for the four WebSockets: letting each client resolve on its own is
+ * how a dual-stack name ends up on IPv6 for the HTTP call (80 ms, 2.8 ms jitter
+ * here) and on IPv4 for the sockets (118 ms, 15 ms jitter), or worse, on an
+ * IPv6 path the Wi-Fi network cannot route at all.
+ *
+ *   - a name with an A record  -> IPv4 literal
+ *   - only AAAA               -> IPv6 literal, bracketed
+ *   - already an address      -> used as-is
+ *   - resolution fails        -> the raw string (so an FQDN that only resolves
+ *                               later, or a LAN mDNS name, still gets a chance)
+ *
+ * The chosen result is logged once per change, because "the domain does not
+ * work" is otherwise indistinguishable from "it resolved to a family we cannot
+ * route". */
+static char s_peer[80] = { 0 };        /* literal used for every connection */
+static int  s_peer_family;
+
+static bool is_ip_literal(const char *h)
 {
-    return strstr(s_cfg->cert_pem, "-----BEGIN CERTIFICATE-----") &&
-           strstr(s_cfg->cert_pem, "-----END CERTIFICATE-----");
+    unsigned char buf[sizeof(struct in6_addr)];
+    return inet_pton(AF_INET, h, buf) == 1 || inet_pton(AF_INET6, h, buf) == 1;
 }
 
-/* A pinned PEM is only handed to the TLS stack when verification is enabled;
- * otherwise the client falls back to CONFIG_ESP_TLS_INSECURE behaviour. */
-static const char *tls_cert_or_null(void)
+static void resolve_peer(void)
 {
-#if CONFIG_MRRC_TLS_VERIFY
-    return tls_cert_ready() ? s_cfg->cert_pem : NULL;
-#else
-    return NULL;
-#endif
+    if (is_ip_literal(s_cfg->host)) {
+        snprintf(s_peer, sizeof s_peer, "%s", s_cfg->host);
+        s_peer_family = strchr(s_cfg->host, ':') ? AF_INET6 : AF_INET;
+        ESP_LOGI(TAG, "peer: %s (literal, %s)", s_peer,
+                 s_peer_family == AF_INET6 ? "IPv6" : "IPv4");
+        return;
+    }
+
+    struct addrinfo hints = { 0 }, *res = NULL;
+    hints.ai_socktype = SOCK_STREAM;
+    hints.ai_family = AF_UNSPEC;
+    int rc = getaddrinfo(s_cfg->host, NULL, &hints, &res);
+    if (rc != 0 || !res) {
+        ESP_LOGW(TAG, "DNS: '%s' did not resolve (%d); passing it through",
+                 s_cfg->host, rc);
+        snprintf(s_peer, sizeof s_peer, "%s", s_cfg->host);
+        s_peer_family = AF_UNSPEC;
+        return;
+    }
+
+    /* Prefer IPv4: every box in the field has an A record, while IPv6
+     * reachability depends on the operator's uplink and on the relay. */
+    struct addrinfo *v4 = NULL, *v6 = NULL;
+    char v4_s[INET_ADDRSTRLEN] = { 0 }, v6_s[INET6_ADDRSTRLEN] = { 0 };
+    for (struct addrinfo *ai = res; ai; ai = ai->ai_next) {
+        if (ai->ai_family == AF_INET && !v4) {
+            v4 = ai;
+            inet_ntop(AF_INET, &((struct sockaddr_in *)ai->ai_addr)->sin_addr,
+                      v4_s, sizeof v4_s);
+        } else if (ai->ai_family == AF_INET6 && !v6) {
+            v6 = ai;
+            inet_ntop(AF_INET6, &((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr,
+                      v6_s, sizeof v6_s);
+        }
+    }
+    freeaddrinfo(res);
+
+    if (v4) {
+        snprintf(s_peer, sizeof s_peer, "%s", v4_s);
+        s_peer_family = AF_INET;
+        ESP_LOGI(TAG, "DNS: %s -> %s (IPv4)%s%s", s_cfg->host, v4_s,
+                 v6_s[0] ? ", also " : "", v6_s);
+    } else if (v6) {
+        snprintf(s_peer, sizeof s_peer, "[%s]", v6_s);   /* brackets for a URI */
+        s_peer_family = AF_INET6;
+        ESP_LOGI(TAG, "DNS: %s -> [%s] (IPv6 only)", s_cfg->host, v6_s);
+    } else {
+        snprintf(s_peer, sizeof s_peer, "%s", s_cfg->host);
+        s_peer_family = AF_UNSPEC;
+        ESP_LOGW(TAG, "DNS: '%s' resolved to nothing usable", s_cfg->host);
+    }
 }
+
+/* No certificate is configured at all: these boxes serve self-signed certs with
+ * a CN the box may not be reachable under, so pinning one breaks the moment the
+ * terminal is pointed at another server.  The link stays TLS-encrypted (password
+ * still required); authentication is the operator's password, not the cert. */
 
 static void bump_main(void)  { g_state.seq++; }
 static void bump_meter(void) { g_state.meter_seq++; }
@@ -456,7 +528,8 @@ static esp_err_t wifi_start(void)
 static bool login(void)
 {
     char url[128];
-    snprintf(url, sizeof url, "https://%s:%d/api/auth/login", s_cfg->host, s_cfg->port);
+    if (!s_peer[0]) resolve_peer();
+    snprintf(url, sizeof url, "https://%s:%d/api/auth/login", s_peer, s_cfg->port);
     cJSON *login = cJSON_CreateObject();
     if (!login) return false;
     if (!cJSON_AddStringToObject(login, "password", s_cfg->srv_pass)) {
@@ -471,7 +544,6 @@ static bool login(void)
         .url = url,
         .method = HTTP_METHOD_POST,
         .timeout_ms = 8000,
-        .cert_pem = tls_cert_or_null(),
         /* The box's certificate usually names a host that does not match the
          * address in use, so the common-name check is skipped either way; with
          * MRRC_TLS_VERIFY the chain is still pinned to the PEM. */
@@ -527,8 +599,9 @@ static void ws_start(void)
     char uri[320];
     /* Token in the query, as the server reads ws.query_params; the header is
      * sent as well so either server version is satisfied. */
-    snprintf(uri, sizeof uri, "wss://%.63s:%d/WSterminal?token=%.200s",
-             s_cfg->host, s_cfg->port, s_token);
+    if (!s_peer[0]) resolve_peer();
+    snprintf(uri, sizeof uri, "wss://%s:%d/WSterminal?token=%.200s",
+             s_peer, s_cfg->port, s_token);
 
     esp_websocket_client_config_t cfg = {
         .uri = uri,
@@ -539,7 +612,6 @@ static void ws_start(void)
         .network_timeout_ms = 10000,
         .ping_interval_sec = 15,
         .pingpong_timeout_sec = 25,
-        .cert_pem = tls_cert_or_null(),
         .skip_cert_common_name_check = true,
     };
     s_ws = esp_websocket_client_init(&cfg);
@@ -601,13 +673,8 @@ void mrrc_net_start(void)
     snprintf(g_state.mode_name, sizeof g_state.mode_name, "---");
     ESP_ERROR_CHECK(net_init());
 
-    /* Provisioning needs credentials; a certificate is only required when the
-     * operator asked for verification (see the TLS policy above). */
-    const bool configured = s_cfg->ssid[0] && s_cfg->host[0] && s_cfg->srv_pass[0]
-#if CONFIG_MRRC_TLS_VERIFY
-                            && tls_cert_ready()
-#endif
-                            ;
+    /* Provisioning needs credentials only — no certificate, ever. */
+    const bool configured = s_cfg->ssid[0] && s_cfg->host[0] && s_cfg->srv_pass[0];
     web_config_start();
     if (configured) {
         xTaskCreatePinnedToCore(net_task, "net", 8192, NULL, 5, NULL, 0);

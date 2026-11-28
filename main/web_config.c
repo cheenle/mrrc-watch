@@ -163,7 +163,6 @@ static esp_err_t config_get(httpd_req_t *req)
     cJSON_AddNumberToObject(o, "port", c.port);
     cJSON_AddBoolToObject(o, "wifi_pass_set", c.pass[0] != 0);
     cJSON_AddBoolToObject(o, "server_pass_set", c.srv_pass[0] != 0);
-    cJSON_AddStringToObject(o, "cert_pem", c.cert_pem);
     cJSON_AddNumberToObject(o, "mic_gain_db", c.mic_gain_db);
     cJSON_AddNumberToObject(o, "volume", c.volume);
     cJSON_AddNumberToObject(o, "backlight", c.backlight);
@@ -208,9 +207,6 @@ static esp_err_t config_post(httpd_req_t *req)
     if (cJSON_IsString((j = cJSON_GetObjectItem(root, "server_pass"))) && j->valuestring[0]) {
         snprintf(c.srv_pass, sizeof c.srv_pass, "%s", j->valuestring);
     }
-    if (cJSON_IsString((j = cJSON_GetObjectItem(root, "cert_pem")))) {
-        snprintf(c.cert_pem, sizeof c.cert_pem, "%s", j->valuestring);
-    }
     if (!json_int(root, "mic_gain_db", 0, 36, &c.mic_gain_db) || c.mic_gain_db % 3 ||
         !json_int(root, "volume", 0, 100, &c.volume) ||
         !json_int(root, "backlight", 5, 100, &c.backlight)) {
@@ -219,10 +215,8 @@ static esp_err_t config_post(httpd_req_t *req)
     }
     cJSON_Delete(root);
 
-    if (!c.ssid[0] || !c.host[0] || !c.srv_pass[0] ||
-        !strstr(c.cert_pem, "-----BEGIN CERTIFICATE-----") ||
-        !strstr(c.cert_pem, "-----END CERTIFICATE-----")) {
-        return send_json(req, err_json("SSID、服务器、密码和有效证书不能为空"), "400 Bad Request");
+    if (!c.ssid[0] || !c.host[0] || !c.srv_pass[0]) {
+        return send_json(req, err_json("SSID、服务器和密码不能为空"), "400 Bad Request");
     }
     esp_err_t err = mrrc_cfg_save(&c);
     if (err != ESP_OK) {
