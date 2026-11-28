@@ -5,15 +5,12 @@
 
 #include "esp_err.h"
 
-#define MRRC_CERT_MAX 4000
-
 typedef struct {
     char ssid[36];
     char pass[68];
     char host[64];
     int  port;
     char srv_pass[68];
-    char cert_pem[MRRC_CERT_MAX];
     int  mic_gain_db;
     int  volume;
     int  backlight;

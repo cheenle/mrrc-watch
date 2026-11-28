@@ -25,3 +25,8 @@ void mrrc_audio_diag(uint32_t *frames, int32_t *peak, int32_t *rms, int32_t *dc,
 
 void mrrc_audio_stats(uint32_t *play, uint32_t *tx, uint32_t *underrun,
                       uint32_t *dropped, size_t *queued);
+
+/* Jitter-buffer internals: trims/inserts/rebuffers, worst write block and the
+ * current/ceiling watermarks — the numbers that explain a bursty link. */
+void mrrc_audio_profile(uint32_t *trims, uint32_t *inserts, uint32_t *rebuf,
+                        uint32_t *wr_max_us, size_t *hi, size_t *used_max);

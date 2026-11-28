@@ -24,7 +24,9 @@ REMOTE=dev/mrrc-watch
 IDF=${IDF:-esp-idf}            # on the remote: ~/$IDF
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-PORT=${MRRC_PORT:-$(ls /dev/ttyACM* 2>/dev/null | head -1)}
+# No device attached must not abort the build: with `set -e` a failing
+# command substitution here used to exit before compiling anything.
+PORT=${MRRC_PORT:-$(ls /dev/ttyACM* 2>/dev/null | head -1 || true)}
 
 PROXY_ENV=""
 if [ -f "$HERE/proxy.env" ]; then

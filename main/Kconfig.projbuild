@@ -12,26 +12,6 @@ menu "MRRC link"
     config MRRC_SERVER_PORT
         int "MRRC server port (wss)"
         default 8888
-    config MRRC_SPECTRUM_PROFILE
-        string "Spectrum profile requested from the server (high/mid/low)"
-        default "mid"
-        help
-            high: 1702 B/frame (~11/s).  mid: 851 B.  low: 851 B at a quarter of
-            the framerate.  On a public link the spectrum shares one TCP
-            connection with the audio, so a big frame delays an audio frame;
-            mid is the default and looks identical on a 410 px panel.
-
-    config MRRC_TLS_VERIFY
-        bool "Verify the server certificate (needs its PEM)"
-        default n
-        help
-            Off (default): the link is TLS-encrypted but the certificate is not
-            authenticated.  This is what works with the self-signed certificates
-            these boxes ship, and with a box whose CN does not match the address
-            in use.
-            On: the certificate stored by the settings page (or the Kconfig
-            default) must be present and is pinned; provisioning without it
-            keeps the radio link down.
 
     config MRRC_MIC_PAIR_34
         bool "Microphone on ES7210 inputs 3/4 instead of 1/2"
@@ -69,12 +49,5 @@ menu "MRRC link"
         string "MRRC server password"
         default ""
 
-    config MRRC_SERVER_CERT_PEM
-        string "Pinned MRRC server certificate (PEM with | separators)"
-        default ""
-        help
-            Exact server certificate or its private CA, used to authenticate both
-            HTTPS login and WSS.  Store the PEM on one line with | for newlines.
-            Networking stays offline while this is empty.
 
 endmenu

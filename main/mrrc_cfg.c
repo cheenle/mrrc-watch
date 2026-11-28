@@ -3,8 +3,11 @@
  *
  *   ssid, pass, host, port, srv_pass      (namespace "mrrc")
  *
- * The settings page additionally stores tls_cert, mic_gain, volume and
- * backlight in the same namespace.  Credentials never belong in tracked files.
+ * The settings page additionally stores mic_gain, volume and backlight.
+ * Credentials never belong in tracked files, and there is deliberately no
+ * server certificate in the configuration: these boxes serve self-signed
+ * certificates, so pinning one breaks the moment the same terminal is pointed
+ * at a different server.
  */
 #include "mrrc_cfg.h"
 
@@ -18,22 +21,6 @@
 static const char *TAG = "cfg";
 static mrrc_cfg_t s_cfg;
 
-static void decode_cert(char *out, size_t out_size, const char *src)
-{
-    size_t n = 0;
-    while (*src && n + 1 < out_size) {
-        if (*src == '|') {
-            out[n++] = '\n';
-            src++;
-        } else if (src[0] == '\\' && src[1] == 'n') {
-            out[n++] = '\n';
-            src += 2;
-        } else {
-            out[n++] = *src++;
-        }
-    }
-    out[n] = 0;
-}
 
 static void nvs_defaults(mrrc_cfg_t *c)
 {
@@ -43,7 +30,6 @@ static void nvs_defaults(mrrc_cfg_t *c)
     snprintf(c->host, sizeof c->host, "%s", CONFIG_MRRC_SERVER_HOST);
     c->port = CONFIG_MRRC_SERVER_PORT;
     snprintf(c->srv_pass, sizeof c->srv_pass, "%s", CONFIG_MRRC_SERVER_PASSWORD);
-    decode_cert(c->cert_pem, sizeof c->cert_pem, CONFIG_MRRC_SERVER_CERT_PEM);
     c->mic_gain_db = CONFIG_MRRC_MIC_GAIN_DB;
     c->volume = 60;
     c->backlight = 80;
@@ -86,12 +72,6 @@ const mrrc_cfg_t *mrrc_cfg_load(void)
         snprintf(s_cfg.srv_pass, sizeof s_cfg.srv_pass, "%.67s", tmp);
     }
 
-    static char cert[MRRC_CERT_MAX];
-    n = sizeof cert;
-    if (nvs_get_str(h, "tls_cert", cert, &n) == ESP_OK) {
-        decode_cert(s_cfg.cert_pem, sizeof s_cfg.cert_pem, cert);
-    }
-
     int32_t v;
     if (nvs_get_i32(h, "mic_gain", &v) == ESP_OK && v >= 0 && v <= 36) {
         s_cfg.mic_gain_db = (int)v;
@@ -130,7 +110,6 @@ esp_err_t mrrc_cfg_save(const mrrc_cfg_t *cfg)
     SAVE_STR("host", cfg->host);
     SAVE_I32("port", cfg->port);
     SAVE_STR("srv_pass", cfg->srv_pass);
-    SAVE_STR("tls_cert", cfg->cert_pem);
     SAVE_I32("mic_gain", cfg->mic_gain_db);
     SAVE_I32("volume", cfg->volume);
     SAVE_I32("backlight", cfg->backlight);

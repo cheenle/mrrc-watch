@@ -540,20 +540,37 @@ void app_main(void)
             uint32_t spec_ok, spec_short, spec_len;
             mrrc_net_ws_stats(&spec_ok, &spec_short, &spec_len);
             ESP_LOGI(TAG, "play=%u tx=%u under=%u q=%u | link=%d rssi=%d rx_audio=%u "
-                     "spec=%lu/%u(len %u) wsdrops=%u upfail=%u freq=%ld(%u chg) %s S%d "
+                     "spec=%lu/%u(len %u) rx=%u wsdrops=%u upfail=%u freq=%ld(%u chg) %s S%d "
                      "span=%ldk bat=%d%% chg=%d mic=%d (%.0f dBFS) imu=%d %+d,%+d,%+d mg "
                      "rtc=%02u:%02u touch %d/%d fps=%.1f heap=%u",
                      (unsigned)play_n, (unsigned)tx_n, (unsigned)under_n,
                      (unsigned)queued,
                      st.link_up, st.rssi, (unsigned)mrrc_net_audio_frames(),
                      (unsigned long)st.spec_seq, (unsigned)spec_ok, (unsigned)spec_len,
-                     (unsigned)mrrc_net_ws_drops(), (unsigned)mrrc_net_send_fail(),
+                     (unsigned)mrrc_net_audio_frames(), (unsigned)mrrc_net_ws_drops(),
+                     (unsigned)mrrc_net_send_fail(),
                      (long)st.freq_hz, (unsigned)freq_changes, st.mode_name,
                      st.s_meter, (long)(st.span_hz / 1000),
                      st.battery_pct, st.charging, mic_peak,
                      20.0f * log10f((float)(mic_peak > 0 ? mic_peak : 1) / 32768.0f),
                      imu_ok, (int)st.ax, (int)st.ay, (int)st.az, st.rtc_hour, st.rtc_min,
                      touch_hits, touch_reads, st.fps, (unsigned)esp_get_free_heap_size());
+            {
+                extern uint32_t s_n_text, s_n_audio, s_n_spec, s_n_bytes;
+                static uint32_t lt, la, ls_, lb;
+                ESP_LOGI(TAG, "ws/s: text=%u audio=%u spec=%u bytes=%u",
+                         (unsigned)(s_n_text - lt), (unsigned)(s_n_audio - la),
+                         (unsigned)(s_n_spec - ls_), (unsigned)(s_n_bytes - lb));
+                lt = s_n_text; la = s_n_audio; ls_ = s_n_spec; lb = s_n_bytes;
+            }
+            {
+                uint32_t trims, inserts, rebuf, wr_max;
+                size_t hi, used_max;
+                mrrc_audio_profile(&trims, &inserts, &rebuf, &wr_max, &hi, &used_max);
+                ESP_LOGI(TAG, "jb: trim=%u ins=%u rebuf=%u wr=%uus hi=%u usedmax=%u",
+                         (unsigned)trims, (unsigned)inserts, (unsigned)rebuf,
+                         (unsigned)wr_max, (unsigned)hi, (unsigned)used_max);
+            }
             ESP_LOGI(TAG, "web=%d err=%d", (int)web_config_running(),
                      web_config_last_err());
             ESP_LOGI(TAG, "heap=%u min=%u internal=%u", (unsigned)esp_get_free_heap_size(),
