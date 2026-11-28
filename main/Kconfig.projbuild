@@ -12,6 +12,15 @@ menu "MRRC link"
     config MRRC_SERVER_PORT
         int "MRRC server port (wss)"
         default 8888
+    config MRRC_SPECTRUM_PROFILE
+        string "Spectrum profile requested from the server (high/mid/low)"
+        default "mid"
+        help
+            high: 1702 B/frame (~11/s).  mid: 851 B.  low: 851 B at a quarter of
+            the framerate.  On a public link the spectrum shares one TCP
+            connection with the audio, so a big frame delays an audio frame;
+            mid is the default and looks identical on a 410 px panel.
+
     config MRRC_TLS_VERIFY
         bool "Verify the server certificate (needs its PEM)"
         default n

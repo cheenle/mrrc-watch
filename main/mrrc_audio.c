@@ -34,7 +34,17 @@ static const char *TAG = "aud";
 
 #define RATE          16000
 #define FRAME         320               /* 20 ms */
-#define RB_BYTES      (48 * 1024)       /* 1.5 s of 16 kHz mono */
+/* 4 s of 16 kHz mono.  Measured on the public path (device -> relay -> frpc ->
+ * box, ~80 ms RTT): audio frames arrive in bursts with a p95 gap of 102 ms and
+ * a worst case of 281 ms, where the LAN path never exceeds 121 ms.  A 1.5 s ring
+ * survived those stalls, but playback started after only 40 ms of audio, so
+ * every 280 ms stall starved the I2S and the audio stuttered. */
+#define RB_BYTES      (128 * 1024)
+
+/* Start (and restart) playback only with this much queued: 300 ms of slack
+ * turns the WAN's worst measured stall into latency instead of an audible gap,
+ * and on the LAN the extra latency is imperceptible. */
+#define PRIME_BYTES   (FRAME * 2 * 15)  /* 15 x 20 ms */
 #define AUDIO_CHAN_TX 0x01
 #define AUDIO_TAG_16K 0x02
 
@@ -155,9 +165,26 @@ void mrrc_audio_mute(bool on)
 static void play_task(void *arg)
 {
     static int16_t pcm[FRAME];
+    static bool primed;
     while (1) {
-        if (s_muted || s_used < FRAME * 2) {
+        if (s_muted) {
+            primed = false;
             vTaskDelay(pdMS_TO_TICKS(10));
+            continue;
+        }
+        /* Wait for the pre-buffer before the first frame, and re-prime after the
+         * stream runs dry — one 300 ms wait instead of a burst of micro-stutters. */
+        if (!primed) {
+            if (s_used < PRIME_BYTES) {
+                vTaskDelay(pdMS_TO_TICKS(10));
+                continue;
+            }
+            primed = true;
+        }
+        if (s_used < FRAME * 2) {
+            primed = false;             /* drained: re-buffer before continuing */
+            static uint32_t re;
+            if ((re++ % 50) == 0) ESP_LOGW(TAG, "playback drained, re-buffering (%u)", (unsigned)re);
             continue;
         }
         size_t got = rb_get((uint8_t *)pcm, sizeof pcm);

@@ -27,8 +27,11 @@
 #include "ui.h"
 #include "web_config.h"
 
+#include <arpa/inet.h>
+#include <netdb.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/socket.h>
 
 #include "cJSON.h"
 #include "esp_check.h"
@@ -265,8 +268,12 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
          * and sending 41 handed the server a frame with a trailing NUL, which
          * it rejected silently — no error, and no spectrum ever arrived
          * (measured: spec_ok stayed 0 while audio frames flowed). */
+        /* Profile choice matters on the public path: "high" is 1702 B per frame
+         * at ~11 fps (~150 kbit/s) that shares one TCP connection with the
+         * audio, so a big frame can sit in front of a 20 ms audio frame.  "mid"
+         * is 851 B and our panel downsamples 850 bins to 410 columns anyway. */
         static const char k_caps[] =
-            "{\"type\":\"spectrumCaps\",\"profile\":\"high\"}";
+            "{\"type\":\"spectrumCaps\",\"profile\":\"" CONFIG_MRRC_SPECTRUM_PROFILE "\"}";
         static const char k_audio[] =
             "{\"type\":\"audioCaps\",\"profile\":\"pcm16\"}";
         /* Serialize the handshake with audio/control writes from other tasks. */
@@ -453,8 +460,47 @@ static esp_err_t wifi_start(void)
 }
 
 /* ── login ───────────────────────────────────────────────────────── */
+/* Resolve the configured host and log what the device actually gets.
+ *
+ * "The domain does not work" has three completely different causes — DNS has no
+ * answer, the answer is an address family the Wi-Fi link cannot route, or the
+ * address is fine and the TCP/TLS connection is refused — and the HTTP client
+ * only reports a bare -1.  This one line distinguishes them. */
+static void log_host_resolution(void)
+{
+    struct addrinfo hints = { 0 }, *res = NULL;
+    hints.ai_family = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    int rc = getaddrinfo(s_cfg->host, NULL, &hints, &res);
+    if (rc != 0 || !res) {
+        ESP_LOGW(TAG, "DNS: '%s' did not resolve (%d)", s_cfg->host, rc);
+        return;
+    }
+    char buf[120] = { 0 };
+    size_t used = 0;
+    int n = 0;
+    for (struct addrinfo *ai = res; ai && n < 3; ai = ai->ai_next, n++) {
+        char host[64] = { 0 };
+        void *addr = ai->ai_family == AF_INET
+                     ? (void *)&((struct sockaddr_in *)ai->ai_addr)->sin_addr
+                     : (void *)&((struct sockaddr_in6 *)ai->ai_addr)->sin6_addr;
+        if (inet_ntop(ai->ai_family, addr, host, sizeof host)) {
+            used += (size_t)snprintf(buf + used, sizeof buf - used, " %s%s",
+                                     ai->ai_family == AF_INET ? "v4:" : "v6:", host);
+            if (used >= sizeof buf) break;
+        }
+    }
+    freeaddrinfo(res);
+    ESP_LOGI(TAG, "DNS: '%s' ->%s", s_cfg->host, buf[0] ? buf : " (nothing)");
+}
+
 static bool login(void)
 {
+    static bool resolved_once;
+    if (!resolved_once) {
+        resolved_once = true;
+        log_host_resolution();
+    }
     char url[128];
     snprintf(url, sizeof url, "https://%s:%d/api/auth/login", s_cfg->host, s_cfg->port);
     cJSON *login = cJSON_CreateObject();
@@ -488,7 +534,12 @@ static bool login(void)
 
     char resp[384] = { 0 };
     int code = -1;
-    if (esp_http_client_open(cli, (int)strlen(body)) == ESP_OK) {
+    esp_err_t open_err = esp_http_client_open(cli, (int)strlen(body));
+    if (open_err != ESP_OK) {
+        ESP_LOGE(TAG, "login: connect failed (%s), errno=%d",
+                 esp_err_to_name(open_err), esp_http_client_get_errno(cli));
+    }
+    if (open_err == ESP_OK) {
         esp_http_client_write(cli, body, (int)strlen(body));
         esp_http_client_fetch_headers(cli);
         size_t used = 0;
@@ -505,7 +556,8 @@ static bool login(void)
     cJSON_free(body);
 
     if (code != 200) {
-        ESP_LOGE(TAG, "login failed (HTTP %d) %s", code, resp);
+        ESP_LOGE(TAG, "login failed (HTTP %d, errno=%d) %s", code,
+                 esp_http_client_get_errno(cli), resp);
         return false;
     }
     cJSON *root = cJSON_Parse(resp);
