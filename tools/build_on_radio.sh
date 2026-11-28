@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Build amoled206 on radio.vlsc.net (the 8-core Mac mini) instead of this SBC.
+# Build mrrc-watch on radio.vlsc.net (the 8-core Mac mini) instead of this SBC.
 #
 #   ./tools/build_on_radio.sh          # sync + build + fetch artefacts
 #   ./tools/build_on_radio.sh flash    # ... and flash the panel
@@ -19,7 +19,7 @@ set -euo pipefail
 
 REMOTE_HOST=${REMOTE_HOST:-radio.vlsc.net}
 REMOTE_USER=${REMOTE_USER:-cheenle}
-REMOTE=dev/amoled206
+REMOTE=dev/mrrc-watch
 IDF=${IDF:-esp-idf}            # on the remote: ~/$IDF
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -51,7 +51,7 @@ ssh "$REMOTE_USER@$REMOTE_HOST" "cd $REMOTE && $PROXY_ENV zsh -c '
 echo "== fetch artefacts =="
 mkdir -p "$HERE/build-radio"
 rsync -a \
-    "$REMOTE_USER@$REMOTE_HOST:$REMOTE/build/amoled206.bin" \
+    "$REMOTE_USER@$REMOTE_HOST:$REMOTE/build/mrrc_watch.bin" \
     "$REMOTE_USER@$REMOTE_HOST:$REMOTE/build/bootloader/bootloader.bin" \
     "$REMOTE_USER@$REMOTE_HOST:$REMOTE/build/partition_table/partition-table.bin" \
     "$HERE/build-radio/"
@@ -66,7 +66,7 @@ if [ "${1:-}" = flash ]; then
     # makes this board boot-loop with "ets_loader.c 78".
     ~/esp/bin/esptool.py -p "$PORT" -b 921600 --after watchdog-reset write_flash \
         --flash_mode dout --flash_size 16MB --flash_freq 80m \
-        0x0 bootloader.bin 0x8000 partition-table.bin 0x10000 amoled206.bin
+        0x0 bootloader.bin 0x8000 partition-table.bin 0x10000 mrrc_watch.bin
 fi
 
 echo "== done =="

@@ -1,4 +1,4 @@
-# amoled206 — Waveshare ESP32-S3-Touch-AMOLED-2.06 bring-up
+# MRRC Watch — Waveshare ESP32-S3-Touch-AMOLED-2.06 terminal
 
 Board bring-up for the **Waveshare ESP32-S3-Touch-AMOLED-2.06** (watch-shaped
 dev board). This is the base layer the MRRC handheld terminal would sit on: it
@@ -134,7 +134,7 @@ esptool.py -p /dev/ttyACM0 -b 921600 write_flash \
   --flash_mode dout --flash_size 16MB --flash_freq 80m \
   0x0     build/bootloader/bootloader.bin \
   0x8000  build/partition_table/partition-table.bin \
-  0x10000 build/amoled206.bin
+  0x10000 build/mrrc_watch.bin
 ```
 
 **`--flash_mode dout` is not a typo.** Flashing the same images with
@@ -151,7 +151,7 @@ only brings the flash up correctly with that mode on this board. Mirror it.
 
 ## Restore the factory firmware
 
-`~/amoled206-backup-20261127/amoled206_flash_32MB.bin` is a full 32 MB dump
+`~/amoled206-backup-20261127/amoled206_flash_32MB.bin` (kept under its original name) is a full 32 MB dump
 (SHA256 in `sha256.txt`), including the factory app, wake-word models and NVS:
 
 ```bash
