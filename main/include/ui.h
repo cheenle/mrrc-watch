@@ -26,6 +26,8 @@ typedef struct {
     /* TX meters.  Only id_amps/vd_volts are reported by this backend while
      * keyed; power/swr stay 0 and the panel prints "n/a" for them. */
     float    id_amps, vd_volts;
+    float    pwr_w;          /* watts, as reported during TX (0.5 W is normal
+                              * for an unmodulated SSB carrier) */
     bool     link_up;
     int      volume_pct;
     int32_t  step_hz;

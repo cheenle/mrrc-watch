@@ -510,53 +510,50 @@ static void draw_scope_label(const ui_state_t *st, dirty_t *d)
     dirty_add(d, 0, Y_LBL, W, Y_PLOT - Y_LBL);
 }
 
-/* While keyed the scope frames are dropped (half duplex), so the trace is gone
- * and this block is free.  What goes there is whatever the server actually
- * measures.
+/* ── TX panel ──────────────────────────────────────────────────────
+ * While keyed there is no spectrum to draw: the server stops sending scope to a
+ * keyed socket and we drop any that arrive, so the trace and the waterfall are
+ * stale by definition.  The whole block is cleared and given over to the meters
+ * the operator actually needs while talking.
  *
- * Measured on this backend (FT-710 + ATR1000, 2026-11-28): during TX the server
- * reports real id_meter (23-24 -> 2.2 A) and vd_meter (209 -> 14.1 V) but
- * power_watts / swr_ratio / alc_pct are all zero.  So the PA current and the
- * supply voltage get bars, and power/SWR/ALC say "n/a" instead of drawing a
- * plausible-looking zero — a meter that always reads 0 W would be worse than
- * no meter at all. */
-static void draw_tx_meters(const ui_state_t *st)
+ * What the backend reports here (measured, FT-710 + ATR-1000): power_watts and
+ * swr_ratio ARE populated during TX (0.3-0.5 W unmodulated, SWR 1.13), ALC and
+ * COMP stay 0, and id_amps/vd_volts are live.  So power and SWR get the big
+ * numerals and the rest a small line — no invented bars for fields that never
+ * arrive. */
+static void draw_tx_panel(const ui_state_t *st)
 {
-    fill(0, Y_PLOT, W, H_PLOT, C_BG);
-    txt(&font_small, 12, Y_PLOT + 4, "TRANSMIT", C_RED);
+    const int top = Y_PLOT;
+    const int bottom = Y_WF + H_WF * WF_ROW_PX;
+    fill(0, top, W, bottom - top, C_BG);
 
-    struct { const char *lbl; float v, full; const char *unit; uint16_t col; } m[2] = {
-        { "ID", st->id_amps, 6.0f, "A",  C_ACCENT },
-        { "VD", st->vd_volts, 16.0f, "V", C_GREEN },
-    };
-    char b[40];
-    for (int i = 0; i < 2; i++) {
-        int y = Y_PLOT + 22 + i * 24;
-        txt(&font_small, 12, y, m[i].lbl, C_DIM);
-        fill(58, y + 2, W - 74 - 90, 14, C_FIELD_D);
-        float f = m[i].v / m[i].full;
-        if (f < 0) f = 0;
-        if (f > 1) f = 1;
-        int w = (int)((W - 74 - 90) * f);
-        if (w > 0) fill(58, y + 2, w, 14, m[i].col);
-        snprintf(b, sizeof b, "%.2f %s", m[i].v, m[i].unit);
-        txt_r(&font_small, W - 10, y, b, C_TEXT);
-    }
-
-    /* RF meters: shown only when the server provides them */
-    bool have_pwr = st->power_w > 0;
-    bool have_swr = st->swr > 1.01f;
-    snprintf(b, sizeof b, "PO %s", have_pwr ? "" : "n/a");
-    if (have_pwr) snprintf(b, sizeof b, "PO %dW", st->power_w);
-    txt(&font_small, 12, Y_PLOT + 74, b, have_pwr ? C_TEXT : C_DIM);
-    snprintf(b, sizeof b, "SWR %s", have_swr ? "" : "n/a");
-    if (have_swr) snprintf(b, sizeof b, "SWR %.1f", st->swr);
-    txt(&font_small, 150, Y_PLOT + 74, b, have_swr ? C_TEXT : C_DIM);
-    txt_r(&font_small, W - 12, Y_PLOT + 74, "ALC n/a", C_DIM);
-
-    /* how long the key has been down */
+    char b[32];
+    txt(&font_small, 14, top + 2, "TRANSMIT", C_RED);
     snprintf(b, sizeof b, "TX %d s", st->tx_secs);
-    txt(&font_small, 12, Y_PLOT + 94, b, C_RED);
+    txt_r(&font_small, W - 14, top + 2, b, C_RED);
+
+    /* POWER — the number that answers "is it coming up at all" */
+    txt(&font_small, 14, top + 20, "POWER", C_DIM);
+    snprintf(b, sizeof b, "%.1f", st->pwr_w);
+    txt(&font_big, 14, top + 30, b, C_ORANGE);
+    txt(&font_ui, 14 + font_width(&font_big, b) + 8, top + 62, "W", C_ORANGE);
+
+    /* SWR — its own line, big enough to read at arm's length */
+    int y = top + 100;
+    txt(&font_small, 14, y, "SWR", C_DIM);
+    snprintf(b, sizeof b, "%.2f", st->swr);
+    txt(&font_ui, 14, y + 16, b, st->swr > 2.0f ? C_RED : C_GREEN);
+
+    /* the two DC meters, which are the ones that move on this radio */
+    y = top + 148;
+    snprintf(b, sizeof b, "ID %.2f A", st->id_amps);
+    txt(&font_small, 14, y, b, C_TEXT);
+    snprintf(b, sizeof b, "VD %.1f V", st->vd_volts);
+    txt(&font_small, 14 + 160, y, b, C_TEXT);
+
+    y += 20;
+    snprintf(b, sizeof b, "ALC %d  COMP %d", (int)(st->alc + 0.5f), 0);
+    txt(&font_small, 14, y, b, C_DIM);
 }
 
 static void draw_plot(bool tx)
@@ -693,7 +690,8 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
     if (menu_was != (int)s_ovl || vol_was != (s_vol_show != 0)) all = true;
     menu_was = (int)s_ovl;
     vol_was = (s_vol_show != 0);
-    bool spec = all || st->spec_seq != s_prev.spec_seq;
+    bool spec = all || st->spec_seq != s_prev.spec_seq ||
+                st->tx_status != s_prev.tx_status;
 
     dirty_t d = { .on = false };
     if (all) fill(0, 0, W, H, C_BG);
@@ -707,9 +705,12 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
             else s_fft[x] = s_fft[x] * (1.0f - FFT_ALPHA) + (float)cols[x] * FFT_ALPHA;
         }
         s_fft_primed = true;
-        if (st->tx_status > 0) draw_tx_meters(st);
-        else draw_plot(false);
-        draw_waterfall(idx);
+        if (st->tx_status > 0) {
+            draw_tx_panel(st);          /* scope and waterfall are stale: gone */
+        } else {
+            draw_plot(false);
+            draw_waterfall(idx);
+        }
         dirty_add(&d, 0, Y_PLOT, W, (Y_WF + H_WF * WF_ROW_PX) - Y_PLOT);
     }
     if (all || st->clock_sec != s_prev.clock_sec || st->battery_pct != s_prev.battery_pct ||

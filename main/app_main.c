@@ -363,6 +363,7 @@ void app_main(void)
         st.tx_status = radio.tx_status;
         st.swr = radio.swr > 0 ? radio.swr : 1.0f;
         st.power_w = (int)(radio.power_w + 0.5f);
+        st.pwr_w = radio.power_w;
         st.span_hz = k_span_hz[radio.scope_span >= 0 && radio.scope_span <= 9
                                ? radio.scope_span : 6];
         st.volume_pct = board_audio_volume();
@@ -422,7 +423,7 @@ void app_main(void)
                 mrrc_audio_tx_start();
                 ptt_on = true;
                 t_tx_start = now;
-            } else if (stage == 1 && now > 85000) {     /* 60 s keyed (stress) */
+            } else if (stage == 1 && now > 37000) {     /* 12 s keyed (meter probe) */
                 stage = 2;
                 ESP_LOGW(TAG, "SELFTEST: PTT off");
                 mrrc_audio_tx_stop();
