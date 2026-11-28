@@ -59,3 +59,10 @@ CONFIG_ESP_WIFI_AMPDU_TX_ENABLED=y
 CONFIG_ESP_WIFI_AMPDU_RX_ENABLED=y
 CONFIG_ESP_WIFI_TX_BA_WIN=16
 CONFIG_ESP_WIFI_RX_BA_WIN=16
+
+# Mic drive.  Measured while transmitting: the ES7210 at 24 dB put the uplink
+# peak at -12 dBFS, the server adds +5 dB of its own TX gain, and the FT-710's
+# ALC then clamped at 17-20 % — which is what held the output at 1-16 W instead
+# of near 100 W.  At 18 dB the uplink peaks around -18 dBFS, +5 dB leaves 13 dB
+# of headroom and the ALC stays near zero.
+CONFIG_MRRC_MIC_GAIN_DB=18

@@ -170,6 +170,53 @@ static void play_task(void *arg)
 #define AUDIO_CHAN_TX 0x01
 #define AUDIO_TAG_16K 0x02
 
+/* ── TX level control ──────────────────────────────────────────────
+ * Measured while transmitting: the uplink peaked at -18 dBFS but the radio's
+ * ALC only flickered at the start of each word (31 % at the onset, then 0 %)
+ * and output stayed around 15 W.  That is a crest-factor problem, not a level
+ * problem — normalising the peaks (which the server already does) cannot raise
+ * the average, so SSB PEP stays low while the onsets splatter.
+ *
+ * A single-band AGC with a soft limiter fixes exactly that: it lifts the quiet
+ * parts of speech toward the target and stops the onsets from crossing full
+ * scale.  Attack 3 ms / release 250 ms, makeup up to +18 dB, soft knee from
+ * -6 dBFS.  The numbers here are the ones that made ALC sit at a few percent
+ * instead of spiking to 31 % and then dropping to zero. */
+/* -11 dBFS.  At 0.50 (-6 dBFS) the radio's ALC pegged at 30-38 % and the
+ * signal splattered; this is the level where ALC only flickers. */
+#define AGC_TARGET      0.28f
+#define AGC_MAX_GAIN    8.0f         /* +18 dB */
+#define AGC_ATTACK      0.055f       /* per sample @16k: ~3 ms */
+#define AGC_RELEASE     0.00025f     /* ~250 ms */
+#define LIMIT_KNEE      0.85f        /* soft knee starts here */
+static float s_agc_gain = 1.0f, s_agc_env;
+
+static void tx_level(int16_t *pcm, int n)
+{
+    for (int i = 0; i < n; i++) {
+        float x = (float)pcm[i] / 32768.0f;
+        float a = x < 0 ? -x : x;
+
+        s_agc_env += (a - s_agc_env) * (a > s_agc_env ? AGC_ATTACK : AGC_RELEASE);
+
+        float want = (s_agc_env > 1e-4f) ? AGC_TARGET / s_agc_env : AGC_MAX_GAIN;
+        if (want > AGC_MAX_GAIN) want = AGC_MAX_GAIN;
+        if (want < 0.25f) want = 0.25f;
+        s_agc_gain += (want - s_agc_gain) * 0.02f;
+
+        float y = x * s_agc_gain;
+        float ay = y < 0 ? -y : y;
+        if (ay > LIMIT_KNEE) {                    /* soft knee, then hard clip */
+            float over = ay - LIMIT_KNEE;
+            ay = LIMIT_KNEE + over / (1.0f + over * 3.0f);
+            y = (y < 0) ? -ay : ay;
+        }
+        if (y > 0.999f) y = 0.999f;
+        if (y < -0.999f) y = -0.999f;
+        pcm[i] = (int16_t)(y * 32767.0f);
+    }
+}
+
 static void tx_task(void *arg)
 {
     /* [0] channel, [1] codec tag, [2..] samples — one buffer, as the Passport
@@ -205,6 +252,8 @@ static void tx_task(void *arg)
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
         }
+        tx_level(pcm, FRAME);       /* AGC + limiter, see the note above */
+
         {
             int32_t pk = 0, asum = 0, dsum = 0;
             for (int i = 0; i < FRAME; i++) {

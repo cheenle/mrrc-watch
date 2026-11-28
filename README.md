@@ -30,6 +30,29 @@ brings up every peripheral and proves each one on screen, without LVGL.
 | RTC PCF85063ATL | ✅ | ticks (verified 2 s/2 s), survives reboots |
 | SD card | ⬜ | not driven yet |
 
+### Transmit chain: three levels that were all wrong
+
+Measured while transmitting, in this order:
+
+1. **The radio's USB audio playback mixer was at −20 dB** (`amixer -c 0 sget
+   Speaker`: `17 [46%] [-20.00 dB]`).  The server writes TX audio to that
+   device, so the modulator saw 20 dB less than intended: unmodulated carrier
+   0.3-0.5 W.  `amixer -c 0 sset Speaker 37` (0 dB) and the same speech reached
+   12-16 W peak.  This is a *box* setting, not a firmware one — persist it with
+   `alsactl store`.
+2. **The uplink had a 20-30 dB crest factor**, so the FT-710's ALC only spiked at
+   the start of each word (31 %) and stayed at 0 % in between: normalising peaks
+   cannot raise average power.  Fixed in firmware with a single-band TX AGC
+   (3 ms attack / 250 ms release, up to +18 dB makeup) plus a soft limiter.
+   Target −11 dBFS: at −6 dBFS the ALC pegged at 30-38 % and splattered.
+3. **The ES7210 sat at 24 dB**, which put the uplink peak at −12 dBFS before the
+   server's own +5 dB TX gain — i.e. clipping.  18 dB leaves 13 dB of headroom
+   (`CONFIG_MRRC_MIC_GAIN_DB`).
+
+The TX panel shows POWER and SWR as 64 px / 22 px numerals with ID, VD, ALC and
+the seconds keyed; the scope and waterfall are cleared while keyed because there
+is no live data for them.
+
 ### The panel is round-cornered — R = 111 px
 
 From Waveshare's own `examples/esp-idf/04_Immersive_block/main/main.c`:
