@@ -12,6 +12,22 @@ menu "MRRC link"
     config MRRC_SERVER_PORT
         int "MRRC server port (wss)"
         default 8888
+    config MRRC_MIC_PAIR_34
+        bool "Microphone on ES7210 inputs 3/4 instead of 1/2"
+        default n
+        help
+            Which analog inputs the microphone capsules are wired to is not in
+            the documentation.  Inputs 1/2 is the documented pair; inputs 3/4 is
+            the alternative to measure.  Selecting more than two inputs puts the
+            ES7210 in TDM mode, which the stereo I2S path here cannot read.
+
+    config MRRC_MIC_GAIN_DB
+        int "ES7210 microphone gain (dB)"
+        default 24
+        range 0 36
+        help
+            3 dB steps, matching the ESP_CODEC_DEV gain ladder.
+
     config MRRC_TOUCH_CAL
         bool "Boot into the touch calibration screen"
         default n

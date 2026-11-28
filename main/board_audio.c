@@ -139,10 +139,19 @@ esp_err_t board_audio_init(i2c_master_bus_handle_t bus)
          * wired.  The board brings out MIC1/MIC2 (the same pair the Waveshare
          * examples capture as L/R) — leaving it 0 selects none and the ADC
          * happily streams silence, which is exactly what we measured. */
+        /* Which analog inputs are wired is not documented.  Selecting more than
+         * two flips the driver into TDM mode (`ENABLE_TDM_MAX_NUM = 3`), which
+         * does not match our stereo I2S — so the default is the documented pair
+         * and the alternative is a build option, to be decided by measurement
+         * (see the TX audio diag line: peak/RMS/DC/L/R). */
+#if CONFIG_MRRC_MIC_PAIR_34
+        const uint8_t mic_sel = ES7210_SEL_MIC3 | ES7210_SEL_MIC4;
+#else
+        const uint8_t mic_sel = ES7210_SEL_MIC1 | ES7210_SEL_MIC2;
+#endif
         es7210_codec_cfg_t es7210_cfg = {
-            .ctrl_if     = ctrl_in,
-            .mic_selected = ES7210_SEL_MIC1 | ES7210_SEL_MIC2 |
-                            ES7210_SEL_MIC3 | ES7210_SEL_MIC4,
+            .ctrl_if      = ctrl_in,
+            .mic_selected = mic_sel,
         };
         const audio_codec_if_t *es7210 = es7210_codec_new(&es7210_cfg);
         if (es7210) {
@@ -169,13 +178,19 @@ esp_err_t board_audio_init(i2c_master_bus_handle_t bus)
         };
         /* Gain before open: the ES7210 latches its PGA when the stream starts
          * (Waveshare's helper closes -> set gain -> opens for this reason). */
-        esp_codec_dev_set_in_gain(s_mic, 24.0f);
+        esp_codec_dev_set_in_gain(s_mic, (float)CONFIG_MRRC_MIC_GAIN_DB);
         esp_codec_dev_open(s_mic, &fs);
     }
     board_audio_pa(true);
 
-    ESP_LOGI(TAG, "ES8311 out=%p ES7210 in=%p @ %d Hz (mic %d ch, left only)",
-             s_spk, s_mic, RATE, MIC_CH);
+    ESP_LOGI(TAG, "ES8311 out=%p ES7210 in=%p @ %d Hz (mic %d ch, %s inputs, %d dB)",
+             s_spk, s_mic, RATE, MIC_CH,
+#if CONFIG_MRRC_MIC_PAIR_34
+             "3/4",
+#else
+             "1/2",
+#endif
+             CONFIG_MRRC_MIC_GAIN_DB);
     return ESP_OK;
 }
 
@@ -196,9 +211,20 @@ size_t board_mic_read(int16_t *pcm, size_t samples)
     int want = (int)(samples * MIC_CH * sizeof(int16_t));
     if (esp_codec_dev_read(s_mic, s_mic_raw, want) != ESP_CODEC_DEV_OK) return 0;
 
-    /* Which channel carries the microphone is not documented; fold both into
-     * one mono stream and report each channel's peak so the answer shows up in
-     * the log instead of being guessed. */
+    /* Mono downmix of the two channels.
+     *
+     * This used to pick, per sample, whichever channel was louder — a quick way
+     * to find out which capsule was wired.  As an uplink it is wrong: the
+     * selection flips whenever the two inputs cross, so the transmitted signal
+     * is a zipper of two different noise floors, and the phase jumps every time
+     * it flips.  Measured on the self-test: peak -9 dBFS but RMS only -47 dBFS
+     * (crest factor 38 dB) — the signature of a sparse, hopping signal rather
+     * than continuous speech.
+     *
+     * Averaging is the correct downmix here: the capsules are ~1 cm apart, so
+     * below 8 kHz the path difference is a fraction of a wavelength and the two
+     * signals add coherently (worst case a few dB of comb at the top end).
+     * The per-channel peaks are still reported so a dead capsule shows up. */
     int pl = 0, pr = 0;
     for (size_t i = 0; i < samples; i++) {
         int l = s_mic_raw[i * MIC_CH];
@@ -207,7 +233,10 @@ size_t board_mic_read(int16_t *pcm, size_t samples)
         int ar = r < 0 ? -r : r;
         if (al > pl) pl = al;
         if (ar > pr) pr = ar;
-        pcm[i] = (int16_t)((al >= ar) ? l : r);
+        int32_t mix = (l + r) / 2;
+        if (mix > 32767) mix = 32767;
+        if (mix < -32768) mix = -32768;
+        pcm[i] = (int16_t)mix;
     }
     s_peak_l = pl;
     s_peak_r = pr;

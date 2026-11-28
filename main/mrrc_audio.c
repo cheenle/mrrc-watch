@@ -45,6 +45,34 @@ static int64_t           s_last_feed_us;
 static volatile bool     s_drain_req;
 
 static uint32_t s_play_frames, s_tx_frames, s_drop_tx, s_underruns;
+
+/* What the uplink actually carries.  Peak/RMS/DC/clipping per frame, plus the
+ * per-channel peaks from board_mic_read(): this is how "is the microphone any
+ * good on TX" gets answered with numbers instead of an opinion. */
+static uint32_t s_diag_frames, s_diag_clip;
+static int32_t  s_diag_peak, s_diag_abs, s_diag_dc;
+static int32_t  s_diag_peak_l, s_diag_peak_r;
+
+void mrrc_audio_diag_reset(void)
+{
+    s_diag_frames = s_diag_clip = 0;
+    s_diag_peak = s_diag_abs = s_diag_dc = 0;
+    s_diag_peak_l = s_diag_peak_r = 0;
+}
+
+void mrrc_audio_diag(uint32_t *frames, int32_t *peak, int32_t *rms, int32_t *dc,
+                     uint32_t *clip, int32_t *peak_l, int32_t *peak_r)
+{
+    if (frames) *frames = s_diag_frames;
+    if (peak) *peak = s_diag_peak;
+    if (rms) *rms = s_diag_frames ? (s_diag_abs / (int32_t)s_diag_frames) : 0;
+    if (dc) *dc = s_diag_frames ? (s_diag_dc / (int32_t)s_diag_frames) : 0;
+    if (clip) *clip = s_diag_clip;
+    if (peak_l) *peak_l = s_diag_peak_l;
+    if (peak_r) *peak_r = s_diag_peak_r;
+}
+
+
 static volatile TaskHandle_t s_tx_task;   /* one uplink task at a time */
 
 /* ── ring buffer ─────────────────────────────────────────────────── */
@@ -176,6 +204,23 @@ static void tx_task(void *arg)
         if (board_mic_read(pcm, FRAME) != FRAME) {
             vTaskDelay(pdMS_TO_TICKS(10));
             continue;
+        }
+        {
+            int32_t pk = 0, asum = 0, dsum = 0;
+            for (int i = 0; i < FRAME; i++) {
+                int v = pcm[i];
+                int a = v < 0 ? -v : v;
+                if (a > pk) pk = a;
+                if (a >= 32760) s_diag_clip++;
+                asum += a;
+                dsum += v;
+            }
+            s_diag_frames++;
+            if (pk > s_diag_peak) s_diag_peak = pk;
+            s_diag_abs += asum / FRAME;
+            s_diag_dc += dsum / FRAME;
+            if (s_peak_l > s_diag_peak_l) s_diag_peak_l = s_peak_l;
+            if (s_peak_r > s_diag_peak_r) s_diag_peak_r = s_peak_r;
         }
         if (mrrc_net_send_bin(buf, bytes)) s_tx_frames++;
         else vTaskDelay(pdMS_TO_TICKS(20));

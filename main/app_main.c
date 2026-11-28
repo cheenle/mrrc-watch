@@ -484,6 +484,24 @@ void app_main(void)
             board_display_flush(dx, dy, dw, dh);
         }
 
+        /* While keyed, print the TX chain numbers once a second: this is the only
+         * view of what the microphone actually contributes to the uplink. */
+        if (ptt_on) {
+            static int64_t t_diag;
+            if (now - t_diag > 1000) {
+                t_diag = now;
+                uint32_t f, clip;
+                int32_t pk, rms, dc, pkl, pkr;
+                mrrc_audio_diag(&f, &pk, &rms, &dc, &clip, &pkl, &pkr);
+                ESP_LOGI(TAG, "TX audio: frames=%u peak=%ld (%.0f dBFS) rms=%ld "
+                         "dc=%ld clip=%u | L=%ld R=%ld",
+                         (unsigned)f, (long)pk,
+                         20.0f * log10f((float)(pk > 0 ? pk : 1) / 32768.0f),
+                         (long)rms, (long)dc, (unsigned)clip, (long)pkl, (long)pkr);
+                mrrc_audio_diag_reset();
+            }
+        }
+
         if (now - t_last_log > 5000) {
             t_last_log = now;
             uint32_t play_n, tx_n, under_n, drop_n;
