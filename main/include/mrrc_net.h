@@ -23,6 +23,8 @@ typedef struct {
 void mrrc_net_start(void);
 bool mrrc_net_up(void);
 int  mrrc_net_rssi(void);
+const char *mrrc_net_peer(void);
+const char *mrrc_net_peer_family(void);
 esp_err_t mrrc_net_ap_start(void);
 bool mrrc_net_ap_on(void);
 const char *mrrc_net_ap_ssid(void);

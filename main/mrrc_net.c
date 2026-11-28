@@ -88,6 +88,9 @@ static SemaphoreHandle_t s_lock;      /* guards g_state / g_spec */
 static SemaphoreHandle_t s_send_mtx;
 static char s_token[TOKEN_MAX];
 static char s_auth[TOKEN_MAX + 32];
+/* Headers for the WebSocket handshakes: the token, and the configured name as
+ * Host (see the note in login()). */
+static char s_ws_hdr[TOKEN_MAX + 96];
 static char s_acc[WS_FRAME_MAX];
 static uint8_t s_bin_acc[WS_FRAME_MAX];
 static volatile bool s_up;
@@ -105,6 +108,10 @@ static mrrc_state_t g_state;
 static uint8_t g_spec[MRRC_BINS];
 static volatile uint32_t g_spec_seq;
 static uint32_t s_rx_audio_frames;
+/* Per-type frame counts, so "the socket is slow" can be split into "we get few
+ * audio frames" vs "we get few frames of anything". */
+uint32_t s_n_text, s_n_audio, s_n_spec, s_n_bytes;
+static int64_t s_last_rx_us;      /* any frame at all */
 static uint32_t s_spec_frames, s_spec_short, s_last_spec_len;
 static volatile bool s_tx_busy;        /* half duplex: radio is not receiving */
 
@@ -120,6 +127,7 @@ void mrrc_state_unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
 
 bool mrrc_net_up(void) { return s_up; }
 int  mrrc_net_rssi(void) { return s_rssi; }
+
 
 /* ── host resolution ───────────────────────────────────────────────
  * The operator may type a domain, an IPv4 literal or an IPv6 literal.  What
@@ -206,6 +214,16 @@ static void resolve_peer(void)
  * a CN the box may not be reachable under, so pinning one breaks the moment the
  * terminal is pointed at another server.  The link stays TLS-encrypted (password
  * still required); authentication is the operator's password, not the cert. */
+
+/* The literal address every connection uses, and the family it came from.
+ * Exposed so "which address did the domain resolve to" is answerable without
+ * catching the boot log (the USB console re-enumerates and loses it). */
+const char *mrrc_net_peer(void) { return s_peer; }
+const char *mrrc_net_peer_family(void)
+{
+    return s_peer_family == AF_INET ? "IPv4"
+         : s_peer_family == AF_INET6 ? "IPv6" : "unresolved";
+}
 
 static void bump_main(void)  { g_state.seq++; }
 static void bump_meter(void) { g_state.meter_seq++; }
@@ -338,13 +356,16 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
          * it rejected silently — no error, and no spectrum ever arrived
          * (measured: spec_ok stayed 0 while audio frames flowed). */
         static const char k_caps[] =
-            "{\"type\":\"spectrumCaps\",\"profile\":\"high\"}";
+            /* "low" (852 B at a quarter of the frame rate) while the waterfall
+             * shares this socket with the audio: the server's per-socket queue
+             * is mixed, and full-size spectrum frames pushed ahead of 20 ms
+             * audio frames are what starved playback on the public path. */
+            "{\"type\":\"spectrumCaps\",\"profile\":\"low\"}";
         static const char k_audio[] =
             "{\"type\":\"audioCaps\",\"profile\":\"pcm16\"}";
         /* Serialize the handshake with audio/control writes from other tasks. */
         if (s_send_mtx) xSemaphoreTake(s_send_mtx, portMAX_DELAY);
-        esp_websocket_client_send_text(s_ws, k_caps, (int)strlen(k_caps),
-                                       pdMS_TO_TICKS(500));
+        /* TEMP: no spectrum on the audio socket (measuring the mixed queue) */
         esp_websocket_client_send_text(s_ws, k_audio, (int)strlen(k_audio),
                                        pdMS_TO_TICKS(500));
         /* Ask for the memory channels: they are pushed on request, not in the
@@ -363,30 +384,31 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         break;
 
     case WEBSOCKET_EVENT_DATA:
+        s_last_rx_us = esp_timer_get_time();
         if (!ev) break;
 
+        /* Binary frames: handled straight from data_ptr, exactly as the
+         * Passport does (mrrc_net.c there).  The reassembly buffer this used to
+         * go through was copied from the *text* path, where a fullState really
+         * does arrive in several events; binary frames do not, and routing them
+         * through payload_offset added a path that could silently drop a frame
+         * — which is what the "connected but only 4 audio frames per second"
+         * symptom looked like.
+         *
+         * The first byte is the channel (server: TERMINAL_CHAN_*):
+         *   0x00 rx audio, 0x02 spectrum.  Length cannot tell them apart (20 ms
+         *   of 16 kHz PCM is 640 B, a scope frame is 852 B). */
         if (ev->op_code == 0x02) {
-            if (!ev->data_ptr || ev->payload_len <= 0 || ev->payload_len > WS_FRAME_MAX ||
-                ev->payload_offset < 0 || ev->data_len < 0 ||
-                ev->payload_offset > ev->payload_len ||
-                ev->data_len > ev->payload_len - ev->payload_offset) {
-                ESP_LOGW(TAG, "invalid binary frame chunk");
-                break;
-            }
-            memcpy(s_bin_acc + ev->payload_offset, ev->data_ptr, (size_t)ev->data_len);
-            if (ev->payload_offset + ev->data_len < ev->payload_len) break;
-            if (ev->payload_len <= 1) break;
-
-            const uint8_t *p = s_bin_acc;
-            const size_t len = (size_t)ev->payload_len;
+            if (!ev->data_ptr || ev->data_len <= 1) break;
+            s_n_bytes += (uint32_t)ev->data_len;
+            const uint8_t *p = (const uint8_t *)ev->data_ptr;
+            const size_t len = (size_t)ev->data_len;
             if (p[0] == 0x02) {
-                /* [0x02][version][850 bins] (the server prepends the channel
-                 * byte to the same frame /WSspectrum sends). */
-                size_t n = len - 2;
                 s_last_spec_len = (uint32_t)len;
-                if (s_tx_busy) break;   /* stale before it is drawn */
-                if (n >= MRRC_BINS) {
+                if (s_tx_busy) break;            /* stale before it is drawn */
+                if (len - 2 >= MRRC_BINS) {
                     s_spec_frames++;
+                    s_n_spec++;
                     mrrc_state_lock();
                     memcpy(g_spec, p + 2, MRRC_BINS);
                     g_spec_seq++;
@@ -395,15 +417,15 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
                     s_spec_short++;
                 }
             } else if (p[0] == 0x00) {
-                /* Skip the channel byte: mrrc_audio_feed works from the codec
-                 * tag onward. */
                 s_rx_audio_frames++;
+                s_n_audio++;
                 mrrc_audio_feed(p + 1, len - 1);
             }
             break;
         }
 
         if (ev->op_code != 0x01 || ev->payload_len <= 0 || !ev->data_ptr) break;
+        s_n_text++;
         if (ev->payload_len > WS_FRAME_MAX) {
             ESP_LOGW(TAG, "text frame too big: %d B", ev->payload_len);
             break;
@@ -528,8 +550,15 @@ static esp_err_t wifi_start(void)
 static bool login(void)
 {
     char url[128];
+    /* Connect by the configured name, not by a literal.
+     *
+     * Substituting the resolved address looked tidier but broke routing: the
+     * Host header (HTTP) and the WebSocket handshake both carry it, so a
+     * name-based reverse proxy answers 502 or refuses the upgrade.  lwIP
+     * resolves the name itself here, which also keeps IPv6 working for names
+     * that only have an AAAA record. */
     if (!s_peer[0]) resolve_peer();
-    snprintf(url, sizeof url, "https://%s:%d/api/auth/login", s_peer, s_cfg->port);
+    snprintf(url, sizeof url, "https://%s:%d/api/auth/login", s_cfg->host, s_cfg->port);
     cJSON *login = cJSON_CreateObject();
     if (!login) return false;
     if (!cJSON_AddStringToObject(login, "password", s_cfg->srv_pass)) {
@@ -586,11 +615,24 @@ static bool login(void)
     bool ok = cJSON_IsString(tok) && tok->valuestring[0];
     if (ok) {
         snprintf(s_token, sizeof s_token, "%s", tok->valuestring);
-        snprintf(s_auth, sizeof s_auth, "Authorization: Bearer %s\r\n", s_token);
+        snprintf(s_auth, sizeof s_auth, "Authorization: Bearer %.200s\r\n", s_token);
+        snprintf(s_ws_hdr, sizeof s_ws_hdr,
+                 "Authorization: Bearer %.200s\r\n", s_token);
         ESP_LOGI(TAG, "logged in");
     }
     cJSON_Delete(root);
     return ok;
+}
+
+/* Destroy the client so the supervisor can build a fresh one: the ESP client
+ * otherwise sits "connected" on a socket whose peer has stopped writing. */
+static void ws_stop(void)
+{
+    if (!s_ws) return;
+    esp_websocket_client_stop(s_ws);
+    esp_websocket_client_destroy(s_ws);
+    s_ws = NULL;
+    s_up = false;
 }
 
 static void ws_start(void)
@@ -601,17 +643,29 @@ static void ws_start(void)
      * sent as well so either server version is satisfied. */
     if (!s_peer[0]) resolve_peer();
     snprintf(uri, sizeof uri, "wss://%s:%d/WSterminal?token=%.200s",
-             s_peer, s_cfg->port, s_token);
+             s_cfg->host, s_cfg->port, s_token);
 
     esp_websocket_client_config_t cfg = {
         .uri = uri,
-        .headers = s_auth,
+        .headers = s_ws_hdr,
         .buffer_size = WS_BUF_SIZE,
         .task_stack = WS_TASK_STACK,
+        /* Above the UI and audio tasks.  The WS task is what drains the socket
+         * and feeds the ring; at the default priority it lost the CPU to a
+         * 411 KB QSPI flush every ~90 ms and the server's mixed terminal queue
+         * then evicted audio in favour of the newest frames (measured: ~4
+         * audio frames/s arriving where a PC on the same link got 48). */
+        .task_prio = 12,
         .reconnect_timeout_ms = 500,
-        .network_timeout_ms = 10000,
-        .ping_interval_sec = 15,
-        .pingpong_timeout_sec = 25,
+        /* Over the public path through the reverse proxy, a 10 s read timeout
+         * was expiring during the proxy's own idle gaps and tearing the socket
+         * down every 20-50 s (server log: "Terminal client disconnected" on that
+         * cycle), which is why only 2-4 audio frames/s ever arrived while a PC on
+         * the same link got 50.  Keep the socket alive and let the server's own
+         * liveness rules do the policing. */
+        .network_timeout_ms = 30000,
+        .ping_interval_sec = 20,
+        .pingpong_timeout_sec = 40,
         .skip_cert_common_name_check = true,
     };
     s_ws = esp_websocket_client_init(&cfg);
@@ -624,6 +678,8 @@ static void ws_start(void)
 }
 
 /* ── supervisor ──────────────────────────────────────────────────── */
+static void ws_stop(void);
+
 static void net_task(void *arg)
 {
     wifi_start();
@@ -656,6 +712,23 @@ static void net_task(void *arg)
             }
         }
         if (s_wifi_up && s_token[0]) ws_start();
+
+        /* Connected but receiving nothing.
+         *
+         * Measured over the public path: the socket reports CONNECTED while the
+         * server sends no text, no audio and no spectrum for tens of seconds,
+         * then it dies.  From the server's side that is a stalled TCP write (its
+         * per-socket pump blocks, so control and audio stop together).  A fresh
+         * client is the only reliable recovery, so tear it down and rebuild. */
+        if (s_ws && s_up) {
+            const int64_t now_us = esp_timer_get_time();
+            if (s_last_rx_us && now_us - s_last_rx_us > 8000000) {
+                ESP_LOGW(TAG, "no frames for %lld s on a connected socket — rebuilding",
+                         (long long)((now_us - s_last_rx_us) / 1000000));
+                ws_stop();
+                s_last_rx_us = 0;
+            }
+        }
 
         vTaskDelay(pdMS_TO_TICKS(500));
     }

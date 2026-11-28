@@ -122,6 +122,9 @@ static esp_err_t status_get(httpd_req_t *req)
     if (!o) return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "json");
     cJSON_AddStringToObject(o, "version", esp_app_get_description()->version);
     cJSON_AddBoolToObject(o, "link_up", mrrc_net_up());
+    /* Which address the configured host resolved to, and its family. */
+    cJSON_AddStringToObject(o, "peer", mrrc_net_peer());
+    cJSON_AddStringToObject(o, "peer_family", mrrc_net_peer_family());
     cJSON_AddBoolToObject(o, "ap_on", mrrc_net_ap_on());
     cJSON_AddStringToObject(o, "ap_ssid", mrrc_net_ap_ssid());
     cJSON_AddNumberToObject(o, "uptime", (double)(esp_timer_get_time() / 1000000));
