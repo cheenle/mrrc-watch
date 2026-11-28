@@ -38,8 +38,11 @@ Measured while transmitting, in this order:
    Speaker`: `17 [46%] [-20.00 dB]`).  The server writes TX audio to that
    device, so the modulator saw 20 dB less than intended: unmodulated carrier
    0.3-0.5 W.  `amixer -c 0 sset Speaker 37` (0 dB) and the same speech reached
-   12-16 W peak.  This is a *box* setting, not a firmware one — persist it with
-   `alsactl store`.
+   12-16 W peak.  This is a *box* setting, not a firmware one: it is persisted
+   with `sudo alsactl store` (previous state backed up alongside), and both
+   restore paths then cover it — `sound.target` pulls `alsa-restore.service` at
+   boot, and udev `90-alsa-restore.rules` runs `alsactl restore` when the card
+   is re-added.
 2. **The uplink had a 20-30 dB crest factor**, so the FT-710's ALC only spiked at
    the start of each word (31 %) and stayed at 0 % in between: normalising peaks
    cannot raise average power.  Fixed in firmware with a single-band TX AGC
