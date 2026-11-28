@@ -79,6 +79,13 @@ static uint32_t s_rx_audio_frames;
 static uint32_t s_spec_frames, s_spec_short, s_last_spec_len;
 static volatile bool s_tx_busy;        /* half duplex: radio is not receiving */
 
+/* Memory channels, as the server keeps them ("memChannels": six slots, holes
+ * allowed).  Recalled with a single memRecall message so the poll cycle cannot
+ * capture a half-applied state — the server's own comment says frequency, then
+ * mode, then frequency again. */
+static mrrc_chan_t s_chan[MRRC_MAX_CH];
+static int s_chan_n;
+
 void mrrc_state_lock(void)   { if (s_lock) xSemaphoreTake(s_lock, portMAX_DELAY); }
 void mrrc_state_unlock(void) { if (s_lock) xSemaphoreGive(s_lock); }
 
@@ -125,6 +132,12 @@ static void apply_field(const char *k, cJSON *v)
         st->tx_status = cJSON_IsTrue(v) ? 1 : 0; bump_main(); bump_meter();
     } else if (!strcmp(k, "power_watts") && cJSON_IsNumber(v)) {
         st->power_w = (float)v->valuedouble; bump_meter();
+    } else if (!strcmp(k, "id_amps") && cJSON_IsNumber(v)) {
+        st->id_amps = (float)v->valuedouble; bump_meter();
+    } else if (!strcmp(k, "vd_volts") && cJSON_IsNumber(v)) {
+        st->vd_volts = (float)v->valuedouble; bump_meter();
+    } else if (!strcmp(k, "alc_pct") && cJSON_IsNumber(v)) {
+        st->alc_pct = (float)v->valuedouble; bump_meter();
     } else if (!strcmp(k, "swr_ratio") && cJSON_IsNumber(v)) {
         st->swr = (float)v->valuedouble; bump_meter();
     } else if (!strcmp(k, "serial_connected") && cJSON_IsBool(v)) {
@@ -167,6 +180,26 @@ static void handle_json(const char *json, int len)
             ESP_LOGW(TAG, "server error: %s", m->valuestring);
             ui_toast(m->valuestring);      /* the operator needs to see a refusal */
         }
+    } else if (!strcmp(type, "memChannels")) {
+        const cJSON *arr = cJSON_GetObjectItem(root, "channels");
+        s_chan_n = 0;
+        if (cJSON_IsArray(arr)) {
+            int i = 0;
+            for (const cJSON *it = arr->child; it && s_chan_n < MRRC_MAX_CH; it = it->next, i++) {
+                if (!cJSON_IsObject(it)) continue;
+                const cJSON *f = cJSON_GetObjectItem(it, "freq");
+                const cJSON *m = cJSON_GetObjectItem(it, "mode");
+                const cJSON *l = cJSON_GetObjectItem(it, "label");
+                mrrc_chan_t *c = &s_chan[s_chan_n];
+                memset(c, 0, sizeof *c);
+                c->slot = i;
+                c->freq_hz = cJSON_IsNumber(f) ? (int32_t)f->valuedouble : 0;
+                if (cJSON_IsString(m)) snprintf(c->mode, sizeof c->mode, "%.7s", m->valuestring);
+                if (cJSON_IsString(l)) snprintf(c->label, sizeof c->label, "%.19s", l->valuestring);
+                s_chan_n++;
+            }
+        }
+        ESP_LOGI(TAG, "memory channels: %d", s_chan_n);
     } else if (!strcmp(type, "onlineUsers") || !strcmp(type, "audioCaps")) {
         /* informational */
     } else {
@@ -199,6 +232,11 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_websocket_client_send_text(s_ws, k_caps, (int)strlen(k_caps),
                                        pdMS_TO_TICKS(500));
         esp_websocket_client_send_text(s_ws, k_audio, (int)strlen(k_audio),
+                                       pdMS_TO_TICKS(500));
+        /* Ask for the memory channels: they are pushed on request, not in the
+         * initial fullState. */
+        esp_websocket_client_send_text(s_ws, "{\"type\":\"memLoadAll\"}",
+                                       (int)strlen("{\"type\":\"memLoadAll\"}"),
                                        pdMS_TO_TICKS(500));
         if (s_send_mtx) xSemaphoreGive(s_send_mtx);
         break;
@@ -509,4 +547,22 @@ void mrrc_net_set_span(int idx)
     snprintf(b, sizeof b, "{\"type\":\"set\",\"field\":\"scope_span\",\"value\":%d}", idx);
     send_text_locked(b);
     ESP_LOGI(TAG, "span -> %d", idx);
+}
+
+int mrrc_net_channels(const mrrc_chan_t **out)
+{
+    if (out) *out = s_chan;
+    return s_chan_n;
+}
+
+void mrrc_net_recall_channel(int idx)
+{
+    if (idx < 0 || idx >= s_chan_n) return;
+    const mrrc_chan_t *c = &s_chan[idx];
+    char b[160];
+    snprintf(b, sizeof b,
+             "{\"type\":\"memRecall\",\"freq\":%ld,\"mode\":\"%.7s\"}",
+             (long)c->freq_hz, c->mode);
+    send_text_locked(b);
+    ESP_LOGI(TAG, "recall %d: %.19s (%ld %s)", idx, c->label, (long)c->freq_hz, c->mode);
 }

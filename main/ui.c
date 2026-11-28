@@ -257,18 +257,46 @@ static void dirty_add(dirty_t *d, int x, int y, int w, int h)
 
 static const char *k_modes[MENU_ROWS] = { "LSB", "USB", "CW-U", "AM", "FM" };
 
-static bool s_menu_open;
+/* Channel list overlay shares the geometry with the mode list. */
+#define CHAN_ROWS 8
+static char s_chan_label[CHAN_ROWS][20];
+static char s_chan_sub[CHAN_ROWS][12];
+static int  s_chan_n;
+static char s_chan_now[20];          /* label of the channel we are on */
+
+typedef enum { OVL_NONE = 0, OVL_MODES, OVL_CHANS } ovl_t;
+static ovl_t s_ovl;
 static int  s_menu_sel;
 static int  s_vol_show;          /* >0 = draw the volume bar */
 static int  s_vol_pct;
 
 void ui_mode_menu(bool open)
 {
-    s_menu_open = open;
+    s_ovl = open ? OVL_MODES : OVL_NONE;
     if (open) s_menu_sel = -1;
 }
 
-bool ui_mode_menu_open(void) { return s_menu_open; }
+void ui_chan_menu(bool open)
+{
+    s_ovl = open ? OVL_CHANS : OVL_NONE;
+    if (open) s_menu_sel = -1;
+}
+
+bool ui_chan_menu_open(void) { return s_ovl == OVL_CHANS; }
+
+void ui_channels_set(const char **labels, const char **subs, int n,
+                     const char *current)
+{
+    if (n > CHAN_ROWS) n = CHAN_ROWS;
+    s_chan_n = n;
+    for (int i = 0; i < n; i++) {
+        snprintf(s_chan_label[i], sizeof s_chan_label[i], "%s", labels[i] ? labels[i] : "");
+        snprintf(s_chan_sub[i], sizeof s_chan_sub[i], "%s", subs[i] ? subs[i] : "");
+    }
+    snprintf(s_chan_now, sizeof s_chan_now, "%s", current ? current : "");
+}
+
+bool ui_mode_menu_open(void) { return s_ovl == OVL_MODES; }
 
 const char *ui_mode_name(int idx)
 {
@@ -293,9 +321,10 @@ static void menu_row_rect(int i, int *y, int *h)
 
 int ui_mode_menu_hit(int x, int y)
 {
-    if (!s_menu_open) return -1;
+    if (s_ovl == OVL_NONE) return -1;
     if (x < MENU_X || x >= MENU_X + MENU_W) return -1;
-    for (int i = 0; i < MENU_ROWS; i++) {
+    const int rows = (s_ovl == OVL_CHANS) ? s_chan_n : MENU_ROWS;
+    for (int i = 0; i < rows; i++) {
         int ry, rh;
         menu_row_rect(i, &ry, &rh);
         if (y >= ry && y < ry + rh) return i;
@@ -320,16 +349,33 @@ bool ui_chip_mode_hit(int x, int y)
     return x >= 0 && x < 150 && y >= Y_CHIPS - 6 && y < H;
 }
 
+bool ui_chip_chan_hit(int x, int y)
+{
+    return x >= W - 190 && x < W && y >= Y_CHIPS - 6 && y < H;
+}
+
 static void draw_mode_menu(void)
 {
-    fill(0, MENU_TOP - 34, W, H - (MENU_TOP - 34), 0x0000);
-    txt(&font_small, MENU_X, MENU_TOP - 26, "MODE  (tap to select)", C_DIM);
+    const bool chans = (s_ovl == OVL_CHANS);
+    const int rows = chans ? s_chan_n : MENU_ROWS;
 
-    for (int i = 0; i < MENU_ROWS; i++) {
+    fill(0, MENU_TOP - 34, W, H - (MENU_TOP - 34), 0x0000);
+    txt(&font_small, MENU_X, MENU_TOP - 26,
+        chans ? "CHANNELS  (tap to recall)" : "MODE  (tap to select)", C_DIM);
+
+    for (int i = 0; i < rows; i++) {
         int y, h;
         menu_row_rect(i, &y, &h);
         fill(MENU_X, y, MENU_W, h, C_FIELD);
-        txt(&font_ui, MENU_X + 22, y + 18, k_modes[i], C_TEXT);
+        /* two columns: label left, frequency/mode right */
+        txt(&font_ui, MENU_X + 20, y + 16,
+            chans ? s_chan_label[i] : k_modes[i], C_TEXT);
+        if (chans) {
+            txt_r(&font_small, MENU_X + MENU_W - 20, y + 22, s_chan_sub[i], C_DIM);
+        }
+    }
+    if (chans && rows == 0) {
+        txt(&font_ui, MENU_X + 20, MENU_TOP + 16, "no channels", C_DIM);
     }
 }
 
@@ -462,6 +508,55 @@ static void draw_scope_label(const ui_state_t *st, dirty_t *d)
     dirty_add(d, 0, Y_LBL, W, Y_PLOT - Y_LBL);
 }
 
+/* While keyed the scope frames are dropped (half duplex), so the trace is gone
+ * and this block is free.  What goes there is whatever the server actually
+ * measures.
+ *
+ * Measured on this backend (FT-710 + ATR1000, 2026-11-28): during TX the server
+ * reports real id_meter (23-24 -> 2.2 A) and vd_meter (209 -> 14.1 V) but
+ * power_watts / swr_ratio / alc_pct are all zero.  So the PA current and the
+ * supply voltage get bars, and power/SWR/ALC say "n/a" instead of drawing a
+ * plausible-looking zero — a meter that always reads 0 W would be worse than
+ * no meter at all. */
+static void draw_tx_meters(const ui_state_t *st)
+{
+    fill(0, Y_PLOT, W, H_PLOT, C_BG);
+    txt(&font_small, 12, Y_PLOT + 4, "TRANSMIT", C_RED);
+
+    struct { const char *lbl; float v, full; const char *unit; uint16_t col; } m[2] = {
+        { "ID", st->id_amps, 6.0f, "A",  C_ACCENT },
+        { "VD", st->vd_volts, 16.0f, "V", C_GREEN },
+    };
+    char b[40];
+    for (int i = 0; i < 2; i++) {
+        int y = Y_PLOT + 22 + i * 24;
+        txt(&font_small, 12, y, m[i].lbl, C_DIM);
+        fill(58, y + 2, W - 74 - 90, 14, C_FIELD_D);
+        float f = m[i].v / m[i].full;
+        if (f < 0) f = 0;
+        if (f > 1) f = 1;
+        int w = (int)((W - 74 - 90) * f);
+        if (w > 0) fill(58, y + 2, w, 14, m[i].col);
+        snprintf(b, sizeof b, "%.2f %s", m[i].v, m[i].unit);
+        txt_r(&font_small, W - 10, y, b, C_TEXT);
+    }
+
+    /* RF meters: shown only when the server provides them */
+    bool have_pwr = st->power_w > 0;
+    bool have_swr = st->swr > 1.01f;
+    snprintf(b, sizeof b, "PO %s", have_pwr ? "" : "n/a");
+    if (have_pwr) snprintf(b, sizeof b, "PO %dW", st->power_w);
+    txt(&font_small, 12, Y_PLOT + 74, b, have_pwr ? C_TEXT : C_DIM);
+    snprintf(b, sizeof b, "SWR %s", have_swr ? "" : "n/a");
+    if (have_swr) snprintf(b, sizeof b, "SWR %.1f", st->swr);
+    txt(&font_small, 150, Y_PLOT + 74, b, have_swr ? C_TEXT : C_DIM);
+    txt_r(&font_small, W - 12, Y_PLOT + 74, "ALC n/a", C_DIM);
+
+    /* how long the key has been down */
+    snprintf(b, sizeof b, "TX %d s", st->tx_secs);
+    txt(&font_small, 12, Y_PLOT + 94, b, C_RED);
+}
+
 static void draw_plot(bool tx)
 {
     fill(0, Y_PLOT, W, H_PLOT, C_BG);
@@ -592,9 +687,9 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
     if (!s_fb) return false;
 
     bool all = !s_have_prev;
-    static bool menu_was, vol_was;
-    if (menu_was != s_menu_open || vol_was != (s_vol_show != 0)) all = true;
-    menu_was = s_menu_open;
+    static int menu_was; static bool vol_was;
+    if (menu_was != (int)s_ovl || vol_was != (s_vol_show != 0)) all = true;
+    menu_was = (int)s_ovl;
     vol_was = (s_vol_show != 0);
     bool spec = all || st->spec_seq != s_prev.spec_seq;
 
@@ -610,7 +705,8 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
             else s_fft[x] = s_fft[x] * (1.0f - FFT_ALPHA) + (float)cols[x] * FFT_ALPHA;
         }
         s_fft_primed = true;
-        draw_plot(st->tx_status > 0);
+        if (st->tx_status > 0) draw_tx_meters(st);
+        else draw_plot(false);
         draw_waterfall(idx);
         dirty_add(&d, 0, Y_PLOT, W, (Y_WF + H_WF * WF_ROW_PX) - Y_PLOT);
     }
@@ -635,7 +731,7 @@ bool ui_render(const ui_state_t *st, int *dx, int *dy, int *dw, int *dh)
     }
 
     if (s_toast[0]) draw_toast(&d);
-    if (s_menu_open) {
+    if (s_ovl != OVL_NONE) {
         draw_mode_menu();
         dirty_add(&d, 0, MENU_TOP - 34, W, H - (MENU_TOP - 34));
     }

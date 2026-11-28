@@ -22,6 +22,10 @@ typedef struct {
     int      power_w;
     int      rssi;
     int      tune_step_hz;
+
+    /* TX meters.  Only id_amps/vd_volts are reported by this backend while
+     * keyed; power/swr stay 0 and the panel prints "n/a" for them. */
+    float    id_amps, vd_volts;
     bool     link_up;
     int      volume_pct;
     int32_t  step_hz;
@@ -60,6 +64,13 @@ int  ui_mode_menu_hit(int x, int y);   /* row index, or -1 */
 bool ui_badge_hit(int x, int y);       /* the mode badge: opens the menu */
 bool ui_chip_mode_hit(int x, int y);
 bool ui_scale_hit(int x, int y);
+bool ui_chip_chan_hit(int x, int y);   /* right third of the chips bar: channels */
+
+/* Channel list overlay (same geometry as the mode list). */
+void ui_chan_menu(bool open);
+bool ui_chan_menu_open(void);
+void ui_channels_set(const char **labels, const char **subs, int n,
+                     const char *current);
 void ui_cal_draw(void);
 void ui_cal_expect(int idx, int *x, int *y);   /* frequency-scale row: cycles the step */
 void ui_volume_badge(int pct);

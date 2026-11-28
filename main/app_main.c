@@ -219,7 +219,15 @@ void app_main(void)
             if (down && gstate == G_IDLE) {
                 /* Tap targets first: a tap must never start a gesture. */
                 const int row = ui_mode_menu_hit(p.x, p.y);
-                if (ui_mode_menu_open()) {
+                if (ui_chan_menu_open()) {
+                    if (row >= 0) {
+                        ESP_LOGI(TAG, "tap: channel row %d", row);
+                        mrrc_net_recall_channel(row);
+                        ui_chan_menu(false);
+                    } else if (!ui_chip_chan_hit(p.x, p.y)) {
+                        ui_chan_menu(false);
+                    }
+                } else if (ui_mode_menu_open()) {
                     if (row >= 0) {
                         ESP_LOGI(TAG, "tap: mode row %d (%s)", row, ui_mode_name(row));
                         mrrc_net_set_mode(ui_mode_name(row));
@@ -233,6 +241,9 @@ void app_main(void)
                 } else if (ui_chip_mode_hit(p.x, p.y)) {
                     vol_mode = !vol_mode;
                     ESP_LOGI(TAG, "tap: knob mode -> %s", vol_mode ? "VOL" : "FREQ");
+                } else if (ui_chip_chan_hit(p.x, p.y)) {
+                    ui_chan_menu(true);
+                    ESP_LOGI(TAG, "tap: channel list");
                 } else if (ui_scale_hit(p.x, p.y)) {
                     tune_step = (tune_step == 1000) ? 100
                               : (tune_step == 100)  ? 10000 : 1000;
@@ -357,6 +368,36 @@ void app_main(void)
         st.volume_pct = board_audio_volume();
         st.ui_mode_vol = vol_mode;
         st.tune_step_hz = tune_step;
+        st.id_amps = radio.id_amps;
+        st.vd_volts = radio.vd_volts;
+        st.alc = radio.alc_pct;
+
+        /* ── memory channels: label list + "which one am I on" ────────── */
+        {
+            static const char *labels[8];
+            static char subs[8][16];
+            static char labelbuf[8][20];
+            const mrrc_chan_t *ch;
+            int n = mrrc_net_channels(&ch);
+            const char *current = NULL;
+            for (int i = 0; i < n && i < 8; i++) {
+                snprintf(labelbuf[i], sizeof labelbuf[i], "%.19s",
+                         ch[i].label[0] ? ch[i].label : "CH");
+                /* Two steps: one long format string here trips
+                 * -Werror=format-truncation for a region it cannot bound. */
+                snprintf(subs[i], sizeof subs[i], "%ld", (long)(ch[i].freq_hz / 1000));
+                size_t used = strlen(subs[i]);
+                if (used + 1 < sizeof subs[i]) {
+                    snprintf(subs[i] + used, sizeof subs[i] - used, " %.7s", ch[i].mode);
+                }
+                labels[i] = labelbuf[i];
+                /* the channel we are sitting on: within 1 kHz */
+                int32_t d = radio.freq_hz - ch[i].freq_hz;
+                if (d < 0) d = -d;
+                if (d <= 1000) current = labelbuf[i];
+            }
+            ui_channels_set(labels, (const char **)subs, n, current);
+        }
         st.step_hz = 1000;
         st.tx_secs = radio.tx_status ? (int)((now - t_tx_start) / 1000) : 0;
         frames++;
