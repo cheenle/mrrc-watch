@@ -422,7 +422,7 @@ void app_main(void)
                 mrrc_audio_tx_start();
                 ptt_on = true;
                 t_tx_start = now;
-            } else if (stage == 1 && now > 28000) {
+            } else if (stage == 1 && now > 85000) {     /* 60 s keyed (stress) */
                 stage = 2;
                 ESP_LOGW(TAG, "SELFTEST: PTT off");
                 mrrc_audio_tx_stop();
@@ -431,6 +431,27 @@ void app_main(void)
             }
         }
 #endif
+
+        /* If the link blipped while the operator is still holding PTT, the
+         * server has already force-released the carrier — re-key it.  Without
+         * this the operator keeps talking into a dead microphone until they
+         * notice; measured here a 60 s transmission lost the socket twice. */
+        if (ptt_on) {
+            static bool was_up = true;
+            static int64_t rekey_at;
+            if (!st.link_up) {
+                was_up = false;
+            } else if (!was_up) {
+                was_up = true;
+                rekey_at = now;                 /* link just came back */
+            }
+            if (rekey_at && now - rekey_at > 800 && rekey_at > 0) {
+                rekey_at = 0;
+                ESP_LOGW(TAG, "link recovered during TX -> re-keying");
+                mrrc_net_set_ptt(true);
+                mrrc_net_send_txhb();
+            }
+        }
 
         /* ── keys: BOOT long = PTT, PWR click = FREQ/VOL ─────────── */
         input_event_t ev;
@@ -510,13 +531,14 @@ void app_main(void)
             uint32_t spec_ok, spec_short, spec_len;
             mrrc_net_ws_stats(&spec_ok, &spec_short, &spec_len);
             ESP_LOGI(TAG, "play=%u tx=%u under=%u q=%u | link=%d rssi=%d rx_audio=%u "
-                     "spec=%lu/%u(len %u) freq=%ld(%u chg) %s S%d "
+                     "spec=%lu/%u(len %u) wsdrops=%u upfail=%u freq=%ld(%u chg) %s S%d "
                      "span=%ldk bat=%d%% chg=%d mic=%d (%.0f dBFS) imu=%d %+d,%+d,%+d mg "
                      "rtc=%02u:%02u touch %d/%d fps=%.1f heap=%u",
                      (unsigned)play_n, (unsigned)tx_n, (unsigned)under_n,
                      (unsigned)queued,
                      st.link_up, st.rssi, (unsigned)mrrc_net_audio_frames(),
                      (unsigned long)st.spec_seq, (unsigned)spec_ok, (unsigned)spec_len,
+                     (unsigned)mrrc_net_ws_drops(), (unsigned)mrrc_net_send_fail(),
                      (long)st.freq_hz, (unsigned)freq_changes, st.mode_name,
                      st.s_meter, (long)(st.span_hz / 1000),
                      st.battery_pct, st.charging, mic_peak,

@@ -68,6 +68,9 @@ static char s_acc[WS_FRAME_MAX];
 static volatile bool s_up;
 static volatile bool s_wifi_up;
 static int s_rssi = -127;
+/* Uplink send failures and socket drops: the two numbers that explain a
+ * transmission that stops in the middle. */
+static uint32_t s_send_fail, s_ws_drops;
 
 /* Snapshot the UI renders from.  The WebSocket task writes it, the UI task
  * copies it under the lock. */
@@ -242,7 +245,8 @@ static void ws_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         break;
 
     case WEBSOCKET_EVENT_DISCONNECTED:
-        ESP_LOGW(TAG, "/WSterminal disconnected");
+        s_ws_drops++;
+        ESP_LOGW(TAG, "/WSterminal disconnected (#%u)", (unsigned)s_ws_drops);
         s_up = false;
         break;
 
@@ -333,9 +337,19 @@ static esp_err_t wifi_start(void)
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &wc));
-    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_MIN_MODEM));
+    /* No modem sleep.  The uplink is a sustained 256 kbit/s (642 B every 20 ms)
+     * while keyed, and MIN_MODEM parks the radio between DTIM beacons: measured
+     * on this link the socket died a few seconds into a transmission and the
+     * server logged "Terminal client disconnected during TX! Forcing RX."
+     * WIFI_PS_NONE costs idle power, which the backlight already dominates. */
+    ESP_ERROR_CHECK(esp_wifi_set_ps(WIFI_PS_NONE));
     ESP_ERROR_CHECK(esp_wifi_start());
-    ESP_LOGI(TAG, "wifi STA -> %s", s_cfg->ssid);
+    /* 40 MHz when the AP allows it: the uplink is a 256 kbit/s sustained stream
+     * and doubling the airtime per frame is the cheapest way to keep it alive on
+     * a weak link.  Harmless when the AP is 20 MHz-only. */
+    esp_err_t bw = esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT40);
+    ESP_LOGI(TAG, "wifi STA -> %s (HT40 %s)", s_cfg->ssid,
+             bw == ESP_OK ? "ok" : "refused");
     return ESP_OK;
 }
 
@@ -472,6 +486,9 @@ void mrrc_net_snapshot(mrrc_state_t *out, uint8_t *spec, uint32_t *spec_seq,
 
 uint32_t mrrc_net_audio_frames(void) { return s_rx_audio_frames; }
 
+uint32_t mrrc_net_send_fail(void) { return s_send_fail; }
+uint32_t mrrc_net_ws_drops(void) { return s_ws_drops; }
+
 void mrrc_net_ws_stats(uint32_t *spec_ok, uint32_t *spec_short, uint32_t *last_len)
 {
     if (spec_ok) *spec_ok = s_spec_frames;
@@ -497,14 +514,21 @@ bool mrrc_net_send_bin(const void *data, size_t len)
     if (!s_ws || !s_up || !data || !s_send_mtx) return false;
     xSemaphoreTake(s_send_mtx, portMAX_DELAY);
     int r = esp_websocket_client_send_bin(s_ws, (const char *)data, (int)len,
-                                          pdMS_TO_TICKS(400));
+                                          pdMS_TO_TICKS(600));
     xSemaphoreGive(s_send_mtx);
-    return r >= 0;
+    if (r < 0) {
+        if ((s_send_fail++ % 20) == 0) {
+            ESP_LOGW(TAG, "uplink send failed (%u so far)", (unsigned)s_send_fail);
+        }
+        return false;
+    }
+    return true;
 }
 
 void mrrc_net_send_txhb(void)
 {
-    send_text_locked("{\"type\":\"txhb\"}");
+    bool ok = send_text_locked("{\"type\":\"txhb\"}");
+    ESP_LOGI(TAG, "txhb sent=%d", ok);
 }
 
 void mrrc_net_set_ptt(bool on)

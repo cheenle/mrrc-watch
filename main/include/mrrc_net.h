@@ -32,6 +32,8 @@ void mrrc_net_snapshot(mrrc_state_t *out, uint8_t *spec, uint32_t *spec_seq,
 
 /* Downlink audio frames received so far (audio itself is the next stage). */
 uint32_t mrrc_net_audio_frames(void);
+uint32_t mrrc_net_send_fail(void);
+uint32_t mrrc_net_ws_drops(void);
 
 /* Spectrum delivery counters: frames accepted, frames rejected as too short,
  * and the byte length of the last one (852 = [chan][version][850]). */
