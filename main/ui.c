@@ -290,8 +290,10 @@ void ui_channels_set(const char **labels, const char **subs, int n,
     if (n > CHAN_ROWS) n = CHAN_ROWS;
     s_chan_n = n;
     for (int i = 0; i < n; i++) {
-        snprintf(s_chan_label[i], sizeof s_chan_label[i], "%s", labels[i] ? labels[i] : "");
-        snprintf(s_chan_sub[i], sizeof s_chan_sub[i], "%s", subs[i] ? subs[i] : "");
+        const char *l = (labels && labels[i]) ? labels[i] : "";
+        const char *b = (subs && subs[i]) ? subs[i] : "";
+        snprintf(s_chan_label[i], sizeof s_chan_label[i], "%s", l);
+        snprintf(s_chan_sub[i], sizeof s_chan_sub[i], "%s", b);
     }
     snprintf(s_chan_now, sizeof s_chan_now, "%s", current ? current : "");
 }

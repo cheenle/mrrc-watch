@@ -375,8 +375,14 @@ void app_main(void)
         /* ── memory channels: label list + "which one am I on" ────────── */
         {
             static const char *labels[8];
-            static char subs[8][16];
+            /* Pointers, one per row.  This used to be a char[8][16] cast to
+             * const char **, which made the UI read the first 16 bytes of the
+             * array as a pointer and dereference it — a guaranteed
+             * LoadProhibited, i.e. a reboot loop, on the frame after the
+             * channel list arrived. */
+            static const char *subs[8];
             static char labelbuf[8][20];
+            static char subbuf[8][16];
             const mrrc_chan_t *ch;
             int n = mrrc_net_channels(&ch);
             const char *current = NULL;
@@ -385,18 +391,19 @@ void app_main(void)
                          ch[i].label[0] ? ch[i].label : "CH");
                 /* Two steps: one long format string here trips
                  * -Werror=format-truncation for a region it cannot bound. */
-                snprintf(subs[i], sizeof subs[i], "%ld", (long)(ch[i].freq_hz / 1000));
-                size_t used = strlen(subs[i]);
-                if (used + 1 < sizeof subs[i]) {
-                    snprintf(subs[i] + used, sizeof subs[i] - used, " %.7s", ch[i].mode);
+                snprintf(subbuf[i], sizeof subbuf[i], "%ld", (long)(ch[i].freq_hz / 1000));
+                size_t used = strlen(subbuf[i]);
+                if (used + 1 < sizeof subbuf[i]) {
+                    snprintf(subbuf[i] + used, sizeof subbuf[i] - used, " %.7s", ch[i].mode);
                 }
                 labels[i] = labelbuf[i];
+                subs[i] = subbuf[i];
                 /* the channel we are sitting on: within 1 kHz */
                 int32_t d = radio.freq_hz - ch[i].freq_hz;
                 if (d < 0) d = -d;
                 if (d <= 1000) current = labelbuf[i];
             }
-            ui_channels_set(labels, (const char **)subs, n, current);
+            ui_channels_set(labels, subs, n, current);
         }
         st.step_hz = 1000;
         st.tx_secs = radio.tx_status ? (int)((now - t_tx_start) / 1000) : 0;
